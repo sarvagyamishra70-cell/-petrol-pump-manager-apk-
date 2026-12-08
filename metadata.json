@@ -1,0 +1,6 @@
+{
+  "name": "Petrol Pump Manager",
+  "description": "Completely offline petrol pump management app for fuel stock, daily sales, deliveries, expenses, employees, reports, and daily closing.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

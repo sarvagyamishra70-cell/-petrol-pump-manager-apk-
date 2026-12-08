@@ -1,0 +1,1435 @@
+rules_version = '2';
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+    // Global safety net: deny everything unless explicitly permitted below
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function hasVerifiedEmail() {
+      return isSignedIn() &&
+             request.auth.token.email is string &&
+             request.auth.token.email.size() > 0 &&
+             request.auth.token.email_verified == true;
+    }
+
+    function authEmailLower() {
+      return request.auth.token.email.lower();
+    }
+
+    function isValidId(id) {
+      return id is string &&
+             id.size() >= 1 &&
+             id.size() <= 128 &&
+             id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function isValidPumpId(pumpId) {
+      return pumpId is string &&
+             pumpId.size() >= 11 &&
+             pumpId.size() <= 15 &&
+             pumpId.matches('^PUMP-[A-Z0-9]{6,10}$');
+    }
+
+    function isOwner(userId) {
+      return isSignedIn() && request.auth.uid == userId;
+    }
+
+    function isPumpOwner(pumpId) {
+      return isSignedIn() &&
+             exists(/databases/$(database)/documents/petrolPumps/$(pumpId)) &&
+             get(/databases/$(database)/documents/petrolPumps/$(pumpId)).data.ownerUid == request.auth.uid;
+    }
+
+    function isPumpActiveMember(pumpId) {
+      return isSignedIn() &&
+             exists(/databases/$(database)/documents/petrolPumps/$(pumpId)/members/$(request.auth.uid)) &&
+             get(/databases/$(database)/documents/petrolPumps/$(pumpId)/members/$(request.auth.uid)).data.status == 'ACTIVE';
+    }
+
+    function hasPumpPermission(pumpId, permKey) {
+      return isSignedIn() && (
+        isPumpOwner(pumpId) ||
+        (
+          exists(/databases/$(database)/documents/petrolPumps/$(pumpId)/members/$(request.auth.uid)) &&
+          get(/databases/$(database)/documents/petrolPumps/$(pumpId)/members/$(request.auth.uid)).data.status == 'ACTIVE' &&
+          (
+            get(/databases/$(database)/documents/petrolPumps/$(pumpId)/members/$(request.auth.uid)).data.role == 'OWNER' ||
+            (
+              'permissions' in get(/databases/$(database)/documents/petrolPumps/$(pumpId)/members/$(request.auth.uid)).data &&
+              get(/databases/$(database)/documents/petrolPumps/$(pumpId)/members/$(request.auth.uid)).data.permissions[permKey] == true
+            )
+          )
+        )
+      );
+    }
+
+    function isEligibleTombstoneDelete(pumpId, data) {
+      return isPumpOwner(pumpId) &&
+             data.deleted == true &&
+             data.deletedAtMillis is int &&
+             data.deletedAtMillis > 0 &&
+             data.deletedAtMillis < (request.time.toMillis() - 15552000000);
+    }
+
+    function isValidPermissions(perms) {
+      return perms is map &&
+             perms.keys().hasAll([
+               'canRecordSales',
+               'canManageStock',
+               'canManageExpenses',
+               'canManageCredit',
+               'canViewReports',
+               'canViewProfit',
+               'canManageEmployees',
+               'canManageSettings'
+             ]) &&
+             perms.keys().hasOnly([
+               'canRecordSales',
+               'canManageStock',
+               'canManageExpenses',
+               'canManageCredit',
+               'canViewReports',
+               'canViewProfit',
+               'canManageEmployees',
+               'canManageSettings'
+             ]) &&
+             perms.canRecordSales is bool &&
+             perms.canManageStock is bool &&
+             perms.canManageExpenses is bool &&
+             perms.canManageCredit is bool &&
+             perms.canViewReports is bool &&
+             perms.canViewProfit is bool &&
+             perms.canManageEmployees is bool &&
+             perms.canManageSettings is bool;
+    }
+
+    function isValidSingleMembershipEntry(entry, expectedPumpId, expectedRole) {
+      return entry is map &&
+             entry.keys().hasAll(['pumpId', 'pumpName', 'role', 'status']) &&
+             entry.keys().hasOnly(['pumpId', 'pumpName', 'role', 'status', 'joinedAt']) &&
+             entry.pumpId == expectedPumpId &&
+             entry.pumpName is string &&
+             entry.pumpName.size() >= 2 &&
+             entry.pumpName.size() <= 100 &&
+             entry.role == expectedRole &&
+             entry.status == 'ACTIVE' &&
+             (!('joinedAt' in entry) ||
+              (entry.joinedAt is timestamp &&
+               entry.joinedAt <= request.time));
+    }
+
+    function isValidMembershipSummaryMap(memberships, expectedPumpId, expectedRole) {
+      return memberships is map &&
+             memberships.keys().hasAll([expectedPumpId]) &&
+             memberships.keys().hasOnly([expectedPumpId]) &&
+             isValidSingleMembershipEntry(memberships[expectedPumpId], expectedPumpId, expectedRole);
+    }
+
+    function isValidMultiMembershipUpdateMap(memberships, existingData, expectedPumpId, expectedRole) {
+      return memberships is map &&
+             memberships.keys().size() >= 1 &&
+             memberships.keys().size() <= 10 &&
+             expectedPumpId in memberships &&
+             isValidSingleMembershipEntry(memberships[expectedPumpId], expectedPumpId, expectedRole) &&
+             (
+               (!('pumpMemberships' in existingData) || !(existingData.pumpMemberships is map))
+                 ? memberships.keys().hasOnly([expectedPumpId])
+                 : (
+                     memberships.diff(existingData.pumpMemberships).addedKeys().hasOnly([expectedPumpId]) &&
+                     memberships.diff(existingData.pumpMemberships).changedKeys().hasOnly([expectedPumpId]) &&
+                     memberships.diff(existingData.pumpMemberships).removedKeys().size() == 0
+                   )
+             );
+    }
+
+    function isValidOwnerPumpLink(userId, data) {
+      return 'primaryPumpId' in data &&
+             data.primaryPumpId is string &&
+             isValidPumpId(data.primaryPumpId) &&
+             'primaryRole' in data &&
+             data.primaryRole == 'OWNER' &&
+             'pumpMemberships' in data &&
+             isValidMembershipSummaryMap(data.pumpMemberships, data.primaryPumpId, 'OWNER') &&
+             !exists(/databases/$(database)/documents/petrolPumps/$(data.primaryPumpId)) &&
+             getAfter(/databases/$(database)/documents/petrolPumps/$(data.primaryPumpId)).data.ownerUid == userId &&
+             getAfter(/databases/$(database)/documents/petrolPumps/$(data.primaryPumpId)/members/$(userId)).data.role == 'OWNER';
+    }
+
+    function isValidInvitedPumpLink(userId, data) {
+      return 'primaryPumpId' in data &&
+             data.primaryPumpId is string &&
+             isValidPumpId(data.primaryPumpId) &&
+             'primaryRole' in data &&
+             data.primaryRole in ['MANAGER', 'WORKER'] &&
+             'pumpMemberships' in data &&
+             isValidMembershipSummaryMap(data.pumpMemberships, data.primaryPumpId, data.primaryRole) &&
+             exists(/databases/$(database)/documents/petrolPumps/$(data.primaryPumpId)) &&
+             getAfter(/databases/$(database)/documents/petrolPumps/$(data.primaryPumpId)/members/$(userId)).data.uid == userId &&
+             getAfter(/databases/$(database)/documents/petrolPumps/$(data.primaryPumpId)/members/$(userId)).data.status == 'ACTIVE' &&
+             getAfter(/databases/$(database)/documents/petrolPumps/$(data.primaryPumpId)/members/$(userId)).data.role == data.primaryRole;
+    }
+
+    function isValidMultiJoinedPumpLink(userId, data, existingData) {
+      return 'primaryPumpId' in data &&
+             data.primaryPumpId is string &&
+             isValidPumpId(data.primaryPumpId) &&
+             'primaryRole' in data &&
+             data.primaryRole in ['MANAGER', 'WORKER'] &&
+             'pumpMemberships' in data &&
+             isValidMultiMembershipUpdateMap(data.pumpMemberships, existingData, data.primaryPumpId, data.primaryRole) &&
+             exists(/databases/$(database)/documents/petrolPumps/$(data.primaryPumpId)) &&
+             getAfter(/databases/$(database)/documents/petrolPumps/$(data.primaryPumpId)/members/$(userId)).data.uid == userId &&
+             getAfter(/databases/$(database)/documents/petrolPumps/$(data.primaryPumpId)/members/$(userId)).data.status == 'ACTIVE' &&
+             getAfter(/databases/$(database)/documents/petrolPumps/$(data.primaryPumpId)/members/$(userId)).data.role == data.primaryRole;
+    }
+
+    function isValidActivePumpSwitch(userId, data, existingData) {
+      return 'primaryPumpId' in data &&
+             data.primaryPumpId is string &&
+             isValidPumpId(data.primaryPumpId) &&
+             'primaryRole' in data &&
+             data.primaryRole in ['OWNER', 'MANAGER', 'WORKER'] &&
+             exists(/databases/$(database)/documents/petrolPumps/$(data.primaryPumpId)) &&
+             (
+               (
+                 data.primaryRole == 'OWNER' &&
+                 get(/databases/$(database)/documents/petrolPumps/$(data.primaryPumpId)).data.ownerUid == userId
+               ) ||
+               (
+                 exists(/databases/$(database)/documents/petrolPumps/$(data.primaryPumpId)/members/$(userId)) &&
+                 get(/databases/$(database)/documents/petrolPumps/$(data.primaryPumpId)/members/$(userId)).data.status == 'ACTIVE' &&
+                 get(/databases/$(database)/documents/petrolPumps/$(data.primaryPumpId)/members/$(userId)).data.role == data.primaryRole
+               )
+             ) &&
+             (
+               !('pumpMemberships' in data) ||
+               ('pumpMemberships' in existingData && data.pumpMemberships == existingData.pumpMemberships) ||
+               isValidMultiMembershipUpdateMap(data.pumpMemberships, existingData, data.primaryPumpId, data.primaryRole)
+             );
+    }
+
+    function isExistingMembershipInactive(userId, existingData) {
+      return 'primaryPumpId' in existingData &&
+             isValidPumpId(existingData.primaryPumpId) &&
+             (
+               !exists(/databases/$(database)/documents/petrolPumps/$(existingData.primaryPumpId)) ||
+               get(/databases/$(database)/documents/petrolPumps/$(existingData.primaryPumpId)).data.ownerUid != userId
+             ) &&
+             (
+               !exists(/databases/$(database)/documents/petrolPumps/$(existingData.primaryPumpId)/members/$(userId)) ||
+               get(/databases/$(database)/documents/petrolPumps/$(existingData.primaryPumpId)/members/$(userId)).data.status != 'ACTIVE'
+             );
+    }
+
+    function isValidUserProfile(data) {
+      return data.userId is string &&
+             data.userId == request.auth.uid &&
+             data.name is string &&
+             data.name.size() >= 1 &&
+             data.name.size() <= 120 &&
+             data.email is string &&
+             data.email.size() <= 254 &&
+             (!('profilePhoto' in data) || (data.profilePhoto is string && data.profilePhoto.size() <= 2048)) &&
+             (!('primaryPumpId' in data) || isValidPumpId(data.primaryPumpId)) &&
+             (!('primaryRole' in data) || data.primaryRole in ['OWNER', 'MANAGER', 'WORKER']) &&
+             (!('pumpMemberships' in data) || (data.pumpMemberships is map && data.pumpMemberships.keys().size() <= 10)) &&
+             data.createdAt is timestamp &&
+             data.createdAt <= request.time &&
+             data.lastLoginAt is timestamp &&
+             data.lastLoginAt <= request.time;
+    }
+
+    function isValidPetrolPump(data, pumpId) {
+      return data.pumpId is string &&
+             data.pumpId == pumpId &&
+             data.pumpName is string &&
+             data.pumpName.size() >= 2 &&
+             data.pumpName.size() <= 100 &&
+             (!('address' in data) || (data.address is string && data.address.size() <= 200)) &&
+             (!('contactNumber' in data) || (data.contactNumber is string && data.contactNumber.size() <= 25)) &&
+             data.ownerUid is string &&
+             isValidId(data.ownerUid) &&
+             data.status in ['ACTIVE', 'INACTIVE'] &&
+             data.createdAt is timestamp &&
+             data.createdAt <= request.time &&
+             data.updatedAt is timestamp &&
+             data.updatedAt <= request.time;
+    }
+
+    function isValidPumpMember(data, pumpId, memberUid) {
+      return data.uid is string &&
+             data.uid == memberUid &&
+             data.pumpId is string &&
+             data.pumpId == pumpId &&
+             data.name is string &&
+             data.name.size() >= 1 &&
+             data.name.size() <= 120 &&
+             data.email is string &&
+             data.email.size() <= 254 &&
+             (!('emailLower' in data) || (data.emailLower is string && data.emailLower.size() <= 254)) &&
+             data.role in ['OWNER', 'MANAGER', 'WORKER'] &&
+             data.status in ['ACTIVE', 'INACTIVE'] &&
+             (!('permissions' in data) || isValidPermissions(data.permissions)) &&
+             (!('acceptedInvitationId' in data) || isValidId(data.acceptedInvitationId)) &&
+             (!('acceptedRequestId' in data) || isValidId(data.acceptedRequestId)) &&
+             data.joinedAt is timestamp &&
+             data.joinedAt <= request.time &&
+             (!('updatedAt' in data) || (data.updatedAt is timestamp && data.updatedAt <= request.time));
+    }
+
+    function isValidPumpInvitation(data, invitationId) {
+      return data.invitationId is string &&
+             data.invitationId == invitationId &&
+             isValidId(data.invitationId) &&
+             data.pumpId is string &&
+             isValidPumpId(data.pumpId) &&
+             data.pumpName is string &&
+             data.pumpName.size() >= 2 &&
+             data.pumpName.size() <= 100 &&
+             data.invitedEmail is string &&
+             data.invitedEmail.size() >= 3 &&
+             data.invitedEmail.size() <= 254 &&
+             data.invitedEmailLower is string &&
+             data.invitedEmailLower.size() >= 3 &&
+             data.invitedEmailLower.size() <= 254 &&
+             data.invitedEmailLower == data.invitedEmail.lower() &&
+             (!('invitedName' in data) || (data.invitedName is string && data.invitedName.size() <= 120)) &&
+             data.role in ['MANAGER', 'WORKER'] &&
+             isValidPermissions(data.permissions) &&
+             data.invitedByUid is string &&
+             isValidId(data.invitedByUid) &&
+             data.invitedByName is string &&
+             data.invitedByName.size() >= 1 &&
+             data.invitedByName.size() <= 120 &&
+             data.invitedByEmail is string &&
+             data.invitedByEmail.size() <= 254 &&
+             data.status in ['PENDING', 'ACCEPTED', 'REJECTED', 'CANCELLED'] &&
+             data.invitationToken is string &&
+             data.invitationToken.size() >= 24 &&
+             data.invitationToken.size() <= 128 &&
+             (!('acceptedByUid' in data) || isValidId(data.acceptedByUid)) &&
+             data.createdAt is timestamp &&
+             data.createdAt <= request.time &&
+             data.updatedAt is timestamp &&
+             data.updatedAt <= request.time &&
+             data.expiresAt is timestamp &&
+             (!('respondedAt' in data) || (data.respondedAt is timestamp && data.respondedAt <= request.time));
+    }
+
+    function isVerifiedAcceptanceForMember(data, pumpId, memberUid) {
+      return hasVerifiedEmail() &&
+             memberUid == request.auth.uid &&
+             'acceptedInvitationId' in data &&
+             isValidId(data.acceptedInvitationId) &&
+             exists(/databases/$(database)/documents/pumpInvitations/$(data.acceptedInvitationId)) &&
+             get(/databases/$(database)/documents/pumpInvitations/$(data.acceptedInvitationId)).data.pumpId == pumpId &&
+             get(/databases/$(database)/documents/pumpInvitations/$(data.acceptedInvitationId)).data.status == 'PENDING' &&
+             get(/databases/$(database)/documents/pumpInvitations/$(data.acceptedInvitationId)).data.expiresAt > request.time &&
+             get(/databases/$(database)/documents/pumpInvitations/$(data.acceptedInvitationId)).data.invitedEmailLower == authEmailLower() &&
+             data.role == get(/databases/$(database)/documents/pumpInvitations/$(data.acceptedInvitationId)).data.role &&
+             data.permissions == get(/databases/$(database)/documents/pumpInvitations/$(data.acceptedInvitationId)).data.permissions &&
+             getAfter(/databases/$(database)/documents/pumpInvitations/$(data.acceptedInvitationId)).data.status == 'ACCEPTED' &&
+             getAfter(/databases/$(database)/documents/pumpInvitations/$(data.acceptedInvitationId)).data.acceptedByUid == memberUid &&
+             getAfter(/databases/$(database)/documents/users/$(memberUid)).data.primaryPumpId == pumpId;
+    }
+
+    function isVerifiedOwnerApprovalForMember(data, pumpId, memberUid) {
+      return isPumpOwner(pumpId) &&
+             memberUid != request.auth.uid &&
+             'acceptedRequestId' in data &&
+             isValidId(data.acceptedRequestId) &&
+             exists(/databases/$(database)/documents/pumpAccessRequests/$(data.acceptedRequestId)) &&
+             isValidOwnerApprovalState(
+               data,
+               pumpId,
+               memberUid,
+               get(/databases/$(database)/documents/pumpAccessRequests/$(data.acceptedRequestId)).data,
+               getAfter(/databases/$(database)/documents/pumpAccessRequests/$(data.acceptedRequestId)).data
+             );
+    }
+
+    function isValidOwnerApprovalState(data, pumpId, memberUid, beforeReq, afterReq) {
+      return beforeReq.pumpId == pumpId &&
+             beforeReq.requesterUid == memberUid &&
+             beforeReq.status == 'PENDING' &&
+             afterReq.status == 'APPROVED' &&
+             afterReq.reviewedByUid == request.auth.uid &&
+             data.role == afterReq.assignedRole &&
+             data.permissions == afterReq.assignedPermissions;
+    }
+
+    function isAfterMemberMatchingApproval(afterMember, reqData) {
+      return afterMember.status == 'ACTIVE' &&
+             afterMember.role == reqData.assignedRole &&
+             afterMember.permissions == reqData.assignedPermissions;
+    }
+
+    function isValidPumpDirectoryDoc(data, pumpId) {
+      return data.keys().hasAll(['pumpId', 'pumpName', 'status', 'updatedAt']) &&
+             data.keys().hasOnly(['pumpId', 'pumpName', 'status', 'updatedAt']) &&
+             data.pumpId is string &&
+             data.pumpId == pumpId &&
+             isValidPumpId(pumpId) &&
+             data.pumpName is string &&
+             data.pumpName.size() >= 2 &&
+             data.pumpName.size() <= 100 &&
+             data.status in ['ACTIVE', 'INACTIVE'] &&
+             data.updatedAt is timestamp &&
+             data.updatedAt <= request.time;
+    }
+
+    function isValidQrInvitationDoc(data, qrId) {
+      return data.keys().hasAll([
+               'qrId', 'pumpId', 'pumpName', 'qrToken', 'defaultRole',
+               'defaultPermissions', 'status', 'createdByUid', 'createdAt', 'updatedAt', 'expiresAt'
+             ]) &&
+             data.keys().hasOnly([
+               'qrId', 'pumpId', 'pumpName', 'qrToken', 'defaultRole',
+               'defaultPermissions', 'status', 'createdByUid', 'createdAt', 'updatedAt', 'expiresAt'
+             ]) &&
+             data.qrId is string &&
+             data.qrId == qrId &&
+             isValidId(qrId) &&
+             data.pumpId is string &&
+             isValidPumpId(data.pumpId) &&
+             data.pumpName is string &&
+             data.pumpName.size() >= 2 &&
+             data.pumpName.size() <= 100 &&
+             data.qrToken is string &&
+             data.qrToken.size() >= 24 &&
+             data.qrToken.size() <= 128 &&
+             data.defaultRole in ['MANAGER', 'WORKER'] &&
+             isValidPermissions(data.defaultPermissions) &&
+             data.status in ['ACTIVE', 'REVOKED'] &&
+             data.createdByUid is string &&
+             isValidId(data.createdByUid) &&
+             data.createdAt is timestamp &&
+             data.createdAt <= request.time &&
+             data.updatedAt is timestamp &&
+             data.updatedAt <= request.time &&
+             data.expiresAt is timestamp;
+    }
+
+    function isValidPumpAccessRequestDoc(data, requestId) {
+      return data.keys().hasAll([
+               'requestId', 'pumpId', 'pumpName', 'requesterUid', 'requesterName',
+               'requesterEmail', 'requesterEmailLower', 'requestedRole', 'source',
+               'status', 'createdAt', 'updatedAt'
+             ]) &&
+             data.keys().hasOnly([
+               'requestId', 'pumpId', 'pumpName', 'requesterUid', 'requesterName',
+               'requesterEmail', 'requesterEmailLower', 'requesterPhotoUrl',
+               'requestedRole', 'assignedRole', 'assignedPermissions', 'source',
+               'qrId', 'qrToken', 'note', 'status', 'reviewedByUid', 'reviewedAt',
+               'createdAt', 'updatedAt'
+             ]) &&
+             data.requestId is string &&
+             data.requestId == requestId &&
+             isValidId(requestId) &&
+             data.pumpId is string &&
+             isValidPumpId(data.pumpId) &&
+             data.pumpName is string &&
+             data.pumpName.size() >= 2 &&
+             data.pumpName.size() <= 100 &&
+             data.requesterUid is string &&
+             isValidId(data.requesterUid) &&
+             data.requesterName is string &&
+             data.requesterName.size() >= 1 &&
+             data.requesterName.size() <= 120 &&
+             data.requesterEmail is string &&
+             data.requesterEmail.size() >= 3 &&
+             data.requesterEmail.size() <= 254 &&
+             data.requesterEmailLower is string &&
+             data.requesterEmailLower == data.requesterEmail.lower() &&
+             (!('requesterPhotoUrl' in data) || (data.requesterPhotoUrl is string && data.requesterPhotoUrl.size() <= 2048)) &&
+             data.requestedRole in ['MANAGER', 'WORKER'] &&
+             (!('assignedRole' in data) || data.assignedRole in ['MANAGER', 'WORKER']) &&
+             (!('assignedPermissions' in data) || isValidPermissions(data.assignedPermissions)) &&
+             data.source in ['QR_CODE', 'PUMP_ID'] &&
+             (!('qrId' in data) || (data.qrId is string && isValidId(data.qrId))) &&
+             (!('qrToken' in data) || (data.qrToken is string && data.qrToken.size() >= 24 && data.qrToken.size() <= 128)) &&
+             (!('note' in data) || (data.note is string && data.note.size() <= 300)) &&
+             data.status in ['PENDING', 'APPROVED', 'REJECTED', 'CANCELLED'] &&
+             (!('reviewedByUid' in data) || (data.reviewedByUid is string && isValidId(data.reviewedByUid))) &&
+             (!('reviewedAt' in data) || (data.reviewedAt is timestamp && data.reviewedAt <= request.time)) &&
+             data.createdAt is timestamp &&
+             data.createdAt <= request.time &&
+             data.updatedAt is timestamp &&
+             data.updatedAt <= request.time;
+    }
+
+    // Phase 5 Shared Record Helpers
+    function isNonNegNumber(v) {
+      return (v is int || v is float) && v >= 0;
+    }
+
+    function isFiniteNum(v) {
+      return v is int || v is float;
+    }
+
+    function isValidSyncEnvelopeCreate(data, pumpId, expectedSyncId) {
+      return data.syncId is string &&
+             data.syncId == expectedSyncId &&
+             isValidId(data.syncId) &&
+             data.pumpId is string &&
+             data.pumpId == pumpId &&
+             data.deleted is bool &&
+             (!data.deleted || (data.deletedAtMillis is int && data.deletedByUid is string && data.deletedByUid == request.auth.uid)) &&
+             data.clientCreatedAt is int &&
+             data.clientCreatedAt >= 0 &&
+             data.clientUpdatedAt is int &&
+             data.clientUpdatedAt >= 0 &&
+             data.createdByUid is string &&
+             data.createdByUid == request.auth.uid &&
+             data.createdByName is string &&
+             data.createdByName.size() >= 1 &&
+             data.createdByName.size() <= 120 &&
+             data.updatedByUid is string &&
+             data.updatedByUid == request.auth.uid &&
+             data.updatedByName is string &&
+             data.updatedByName.size() >= 1 &&
+             data.updatedByName.size() <= 120 &&
+             data.createdAt is timestamp &&
+             data.createdAt <= request.time &&
+             data.updatedAt is timestamp &&
+             data.updatedAt <= request.time;
+    }
+
+    function isValidSyncEnvelopeUpdate(data, oldData, pumpId, expectedSyncId) {
+      return data.syncId == oldData.syncId &&
+             data.syncId == expectedSyncId &&
+             data.pumpId == oldData.pumpId &&
+             data.pumpId == pumpId &&
+             data.createdByUid == oldData.createdByUid &&
+             data.createdByName == oldData.createdByName &&
+             data.createdAt == oldData.createdAt &&
+             data.clientCreatedAt == oldData.clientCreatedAt &&
+             data.deleted is bool &&
+             (!data.deleted || (data.deletedAtMillis is int && data.deletedByUid is string && isValidId(data.deletedByUid))) &&
+             data.clientUpdatedAt is int &&
+             data.clientUpdatedAt >= 0 &&
+             data.updatedByUid is string &&
+             data.updatedByUid == request.auth.uid &&
+             data.updatedByName is string &&
+             data.updatedByName.size() >= 1 &&
+             data.updatedByName.size() <= 120 &&
+             data.updatedAt is timestamp &&
+             data.updatedAt <= request.time;
+    }
+
+    function isValidTankConfigDoc(data, pumpId, fuelType) {
+      return fuelType in ['PETROL', 'DIESEL'] &&
+             data.keys().hasAll([
+               'syncId', 'pumpId', 'fuelType', 'capacityLitres', 'openingStockLitres',
+               'lowStockLimitLitres', 'defaultPricePerLitre', 'lastUpdatedMillis',
+               'deleted', 'clientCreatedAt', 'clientUpdatedAt',
+               'createdByUid', 'createdByName', 'updatedByUid', 'updatedByName', 'createdAt', 'updatedAt'
+             ]) &&
+             data.keys().hasOnly([
+               'syncId', 'pumpId', 'fuelType', 'capacityLitres', 'openingStockLitres',
+               'lowStockLimitLitres', 'defaultPricePerLitre', 'lastUpdatedMillis',
+               'deleted', 'clientCreatedAt', 'clientUpdatedAt',
+               'createdByUid', 'createdByName', 'updatedByUid', 'updatedByName', 'createdAt', 'updatedAt'
+             ]) &&
+             data.fuelType == fuelType &&
+             data.deleted == false &&
+             isFiniteNum(data.capacityLitres) && data.capacityLitres >= 1 &&
+             isNonNegNumber(data.openingStockLitres) &&
+             isNonNegNumber(data.lowStockLimitLitres) &&
+             isNonNegNumber(data.defaultPricePerLitre) &&
+             data.lastUpdatedMillis is int;
+    }
+
+    function isValidStockSummaryDoc(data, pumpId, fuelType) {
+      return fuelType in ['PETROL', 'DIESEL'] &&
+             data.keys().hasAll([
+               'pumpId', 'fuelType', 'openingStockLitres', 'totalReceivedLitres',
+               'totalSoldLitres', 'totalAdjustedLitres', 'currentStockLitres',
+               'lastEventSyncId', 'updatedByUid', 'updatedByName', 'updatedAt'
+             ]) &&
+             data.keys().hasOnly([
+               'pumpId', 'fuelType', 'openingStockLitres', 'totalReceivedLitres',
+               'totalSoldLitres', 'totalAdjustedLitres', 'currentStockLitres',
+               'lastEventSyncId', 'updatedByUid', 'updatedByName', 'updatedAt'
+             ]) &&
+             data.pumpId == pumpId &&
+             data.fuelType == fuelType &&
+             isNonNegNumber(data.openingStockLitres) &&
+             isNonNegNumber(data.totalReceivedLitres) &&
+             isNonNegNumber(data.totalSoldLitres) &&
+             isFiniteNum(data.totalAdjustedLitres) &&
+             isFiniteNum(data.currentStockLitres) &&
+             data.lastEventSyncId is string &&
+             data.lastEventSyncId.size() <= 128 &&
+             data.updatedByUid is string &&
+             data.updatedByUid == request.auth.uid &&
+             data.updatedByName is string &&
+             data.updatedByName.size() >= 1 &&
+             data.updatedByName.size() <= 120 &&
+             data.updatedAt is timestamp &&
+             data.updatedAt <= request.time;
+    }
+
+    function isValidSaleDoc(data) {
+      return data.keys().hasAll([
+               'syncId', 'pumpId', 'fuelType', 'litresSold', 'totalAmount', 'paymentMethod',
+               'timestampMillis', 'note', 'deleted', 'clientCreatedAt', 'clientUpdatedAt',
+               'createdByUid', 'createdByName', 'updatedByUid', 'updatedByName', 'createdAt', 'updatedAt'
+             ]) &&
+             data.keys().hasOnly([
+               'syncId', 'pumpId', 'fuelType', 'litresSold', 'totalAmount', 'paymentMethod',
+               'timestampMillis', 'note', 'deleted', 'deletedAtMillis', 'deletedByUid',
+               'clientCreatedAt', 'clientUpdatedAt',
+               'createdByUid', 'createdByName', 'updatedByUid', 'updatedByName', 'createdAt', 'updatedAt'
+             ]) &&
+             data.fuelType in ['PETROL', 'DIESEL'] &&
+             isNonNegNumber(data.litresSold) &&
+             isNonNegNumber(data.totalAmount) &&
+             data.paymentMethod in ['CASH', 'UPI', 'CARD', 'CREDIT'] &&
+             data.timestampMillis is int &&
+             data.note is string && data.note.size() <= 500;
+    }
+
+    function isValidDeliveryDoc(data) {
+      return data.keys().hasAll([
+               'syncId', 'pumpId', 'fuelType', 'litresReceived', 'purchaseAmount',
+               'timestampMillis', 'note', 'deleted', 'clientCreatedAt', 'clientUpdatedAt',
+               'createdByUid', 'createdByName', 'updatedByUid', 'updatedByName', 'createdAt', 'updatedAt'
+             ]) &&
+             data.keys().hasOnly([
+               'syncId', 'pumpId', 'fuelType', 'litresReceived', 'purchaseAmount',
+               'timestampMillis', 'note', 'deleted', 'deletedAtMillis', 'deletedByUid',
+               'clientCreatedAt', 'clientUpdatedAt',
+               'createdByUid', 'createdByName', 'updatedByUid', 'updatedByName', 'createdAt', 'updatedAt'
+             ]) &&
+             data.fuelType in ['PETROL', 'DIESEL'] &&
+             isNonNegNumber(data.litresReceived) &&
+             isNonNegNumber(data.purchaseAmount) &&
+             data.timestampMillis is int &&
+             data.note is string && data.note.size() <= 500;
+    }
+
+    function isValidStockAdjustmentDoc(data) {
+      return data.keys().hasAll([
+               'syncId', 'pumpId', 'fuelType', 'previousStockLitres', 'newStockLitres', 'deltaLitres',
+               'timestampMillis', 'reason', 'deleted', 'clientCreatedAt', 'clientUpdatedAt',
+               'createdByUid', 'createdByName', 'updatedByUid', 'updatedByName', 'createdAt', 'updatedAt'
+             ]) &&
+             data.keys().hasOnly([
+               'syncId', 'pumpId', 'fuelType', 'previousStockLitres', 'newStockLitres', 'deltaLitres',
+               'timestampMillis', 'reason', 'deleted', 'deletedAtMillis', 'deletedByUid',
+               'clientCreatedAt', 'clientUpdatedAt',
+               'createdByUid', 'createdByName', 'updatedByUid', 'updatedByName', 'createdAt', 'updatedAt'
+             ]) &&
+             data.fuelType in ['PETROL', 'DIESEL'] &&
+             isFiniteNum(data.previousStockLitres) &&
+             isNonNegNumber(data.newStockLitres) &&
+             isFiniteNum(data.deltaLitres) &&
+             data.timestampMillis is int &&
+             data.reason is string && data.reason.size() <= 500;
+    }
+
+    function isValidExpenseDoc(data) {
+      return data.keys().hasAll([
+               'syncId', 'pumpId', 'category', 'amount', 'paymentMethod', 'dateMillis', 'description',
+               'deleted', 'clientCreatedAt', 'clientUpdatedAt',
+               'createdByUid', 'createdByName', 'updatedByUid', 'updatedByName', 'createdAt', 'updatedAt'
+             ]) &&
+             data.keys().hasOnly([
+               'syncId', 'pumpId', 'category', 'amount', 'paymentMethod', 'dateMillis', 'description',
+               'deleted', 'deletedAtMillis', 'deletedByUid',
+               'clientCreatedAt', 'clientUpdatedAt',
+               'createdByUid', 'createdByName', 'updatedByUid', 'updatedByName', 'createdAt', 'updatedAt'
+             ]) &&
+             data.category is string && data.category.size() >= 1 && data.category.size() <= 100 &&
+             isNonNegNumber(data.amount) &&
+             data.paymentMethod in ['CASH', 'UPI', 'CARD', 'CREDIT'] &&
+             data.dateMillis is int &&
+             data.description is string && data.description.size() <= 500;
+    }
+
+    function isValidCreditRecordDoc(data) {
+      return data.keys().hasAll([
+               'syncId', 'pumpId', 'personName', 'phoneNumber', 'creditAmount', 'creditDateMillis',
+               'description', 'createdAtMillis', 'deleted', 'clientCreatedAt', 'clientUpdatedAt',
+               'createdByUid', 'createdByName', 'updatedByUid', 'updatedByName', 'createdAt', 'updatedAt'
+             ]) &&
+             data.keys().hasOnly([
+               'syncId', 'pumpId', 'personName', 'phoneNumber', 'creditAmount', 'creditDateMillis',
+               'description', 'createdAtMillis', 'deleted', 'deletedAtMillis', 'deletedByUid',
+               'clientCreatedAt', 'clientUpdatedAt',
+               'createdByUid', 'createdByName', 'updatedByUid', 'updatedByName', 'createdAt', 'updatedAt'
+             ]) &&
+             data.personName is string && data.personName.size() >= 1 && data.personName.size() <= 120 &&
+             data.phoneNumber is string && data.phoneNumber.size() <= 30 &&
+             isNonNegNumber(data.creditAmount) &&
+             data.creditDateMillis is int &&
+             data.description is string && data.description.size() <= 500 &&
+             data.createdAtMillis is int;
+    }
+
+    function isValidCreditPaymentDoc(data) {
+      return data.keys().hasAll([
+               'syncId', 'pumpId', 'creditSyncId', 'amountPaid', 'paymentDateMillis', 'note',
+               'deleted', 'clientCreatedAt', 'clientUpdatedAt',
+               'createdByUid', 'createdByName', 'updatedByUid', 'updatedByName', 'createdAt', 'updatedAt'
+             ]) &&
+             data.keys().hasOnly([
+               'syncId', 'pumpId', 'creditSyncId', 'amountPaid', 'paymentDateMillis', 'note',
+               'deleted', 'deletedAtMillis', 'deletedByUid',
+               'clientCreatedAt', 'clientUpdatedAt',
+               'createdByUid', 'createdByName', 'updatedByUid', 'updatedByName', 'createdAt', 'updatedAt'
+             ]) &&
+             data.creditSyncId is string && isValidId(data.creditSyncId) &&
+             isNonNegNumber(data.amountPaid) &&
+             data.paymentDateMillis is int &&
+             data.note is string && data.note.size() <= 500;
+    }
+
+    function isValidEmployeeDoc(data) {
+      return data.keys().hasAll([
+               'syncId', 'pumpId', 'name', 'phone', 'role', 'salaryAmount', 'salaryCycle', 'status',
+               'joinedDateMillis', 'deleted', 'clientCreatedAt', 'clientUpdatedAt',
+               'createdByUid', 'createdByName', 'updatedByUid', 'updatedByName', 'createdAt', 'updatedAt'
+             ]) &&
+             data.keys().hasOnly([
+               'syncId', 'pumpId', 'name', 'phone', 'role', 'salaryAmount', 'salaryCycle', 'status',
+               'joinedDateMillis', 'deleted', 'deletedAtMillis', 'deletedByUid',
+               'clientCreatedAt', 'clientUpdatedAt',
+               'createdByUid', 'createdByName', 'updatedByUid', 'updatedByName', 'createdAt', 'updatedAt'
+             ]) &&
+             data.name is string && data.name.size() >= 1 && data.name.size() <= 120 &&
+             data.phone is string && data.phone.size() <= 30 &&
+             data.role is string && data.role.size() >= 1 && data.role.size() <= 80 &&
+             isNonNegNumber(data.salaryAmount) &&
+             data.salaryCycle is string && data.salaryCycle.size() >= 1 && data.salaryCycle.size() <= 40 &&
+             data.status in ['ACTIVE', 'ON_LEAVE', 'INACTIVE'] &&
+             data.joinedDateMillis is int;
+    }
+
+    function isValidDailyClosingDoc(data, dateKey) {
+      return data.keys().hasAll([
+               'syncId', 'pumpId', 'dateKey', 'dateMillis',
+               'petrolOpening', 'petrolReceived', 'petrolSold', 'petrolClosing',
+               'dieselOpening', 'dieselReceived', 'dieselSold', 'dieselClosing',
+               'totalSalesAmount', 'cashSales', 'upiSales', 'cardSales', 'creditSales',
+               'totalExpenses', 'closedAtMillis', 'note', 'deleted', 'clientCreatedAt', 'clientUpdatedAt',
+               'createdByUid', 'createdByName', 'updatedByUid', 'updatedByName', 'createdAt', 'updatedAt'
+             ]) &&
+             data.keys().hasOnly([
+               'syncId', 'pumpId', 'dateKey', 'dateMillis',
+               'petrolOpening', 'petrolReceived', 'petrolSold', 'petrolClosing',
+               'dieselOpening', 'dieselReceived', 'dieselSold', 'dieselClosing',
+               'totalSalesAmount', 'cashSales', 'upiSales', 'cardSales', 'creditSales',
+               'totalExpenses', 'closedAtMillis', 'note', 'deleted', 'deletedAtMillis', 'deletedByUid',
+               'clientCreatedAt', 'clientUpdatedAt',
+               'createdByUid', 'createdByName', 'updatedByUid', 'updatedByName', 'createdAt', 'updatedAt'
+             ]) &&
+             data.dateKey == dateKey &&
+             data.dateMillis is int &&
+             isFiniteNum(data.petrolOpening) && isFiniteNum(data.petrolReceived) &&
+             isFiniteNum(data.petrolSold) && isFiniteNum(data.petrolClosing) &&
+             isFiniteNum(data.dieselOpening) && isFiniteNum(data.dieselReceived) &&
+             isFiniteNum(data.dieselSold) && isFiniteNum(data.dieselClosing) &&
+             isNonNegNumber(data.totalSalesAmount) && isNonNegNumber(data.cashSales) &&
+             isNonNegNumber(data.upiSales) && isNonNegNumber(data.cardSales) &&
+             isNonNegNumber(data.creditSales) && isNonNegNumber(data.totalExpenses) &&
+             data.closedAtMillis is int &&
+             data.note is string && data.note.size() <= 500;
+    }
+
+    function isValidMarginConfigDoc(data, effectiveDateKey) {
+      return data.keys().hasAll([
+               'syncId', 'pumpId', 'effectiveDateKey', 'effectiveFromMillis',
+               'petrolMarginPerLitre', 'dieselMarginPerLitre', 'updatedAtMillis', 'note',
+               'deleted', 'clientCreatedAt', 'clientUpdatedAt',
+               'createdByUid', 'createdByName', 'updatedByUid', 'updatedByName', 'createdAt', 'updatedAt'
+             ]) &&
+             data.keys().hasOnly([
+               'syncId', 'pumpId', 'effectiveDateKey', 'effectiveFromMillis',
+               'petrolMarginPerLitre', 'dieselMarginPerLitre', 'updatedAtMillis', 'note',
+               'deleted', 'deletedAtMillis', 'deletedByUid',
+               'clientCreatedAt', 'clientUpdatedAt',
+               'createdByUid', 'createdByName', 'updatedByUid', 'updatedByName', 'createdAt', 'updatedAt'
+             ]) &&
+             data.effectiveDateKey == effectiveDateKey &&
+             data.effectiveFromMillis is int &&
+             isNonNegNumber(data.petrolMarginPerLitre) &&
+             isNonNegNumber(data.dieselMarginPerLitre) &&
+             data.updatedAtMillis is int &&
+             data.note is string && data.note.size() <= 500;
+    }
+
+    function isValidOtherIncomeDoc(data) {
+      return data.keys().hasAll([
+               'syncId', 'pumpId', 'source', 'amount', 'dateMillis', 'note',
+               'deleted', 'clientCreatedAt', 'clientUpdatedAt',
+               'createdByUid', 'createdByName', 'updatedByUid', 'updatedByName', 'createdAt', 'updatedAt'
+             ]) &&
+             data.keys().hasOnly([
+               'syncId', 'pumpId', 'source', 'amount', 'dateMillis', 'note',
+               'deleted', 'deletedAtMillis', 'deletedByUid',
+               'clientCreatedAt', 'clientUpdatedAt',
+               'createdByUid', 'createdByName', 'updatedByUid', 'updatedByName', 'createdAt', 'updatedAt'
+             ]) &&
+             data.source is string && data.source.size() >= 1 && data.source.size() <= 120 &&
+             isNonNegNumber(data.amount) &&
+             data.dateMillis is int &&
+             data.note is string && data.note.size() <= 500;
+    }
+
+    // Private per-user profile documents
+    match /users/{userId} {
+      allow get: if isValidId(userId) && isOwner(userId);
+      allow list: if false;
+
+      allow create: if isValidId(userId) &&
+                       isOwner(userId) &&
+                       isValidUserProfile(incoming()) &&
+                       (
+                         (
+                           incoming().keys().hasAll(['userId', 'name', 'email', 'createdAt', 'lastLoginAt']) &&
+                           incoming().keys().hasOnly(['userId', 'name', 'email', 'profilePhoto', 'createdAt', 'lastLoginAt'])
+                         ) || (
+                           incoming().keys().hasAll(['userId', 'name', 'email', 'primaryPumpId', 'primaryRole', 'pumpMemberships', 'createdAt', 'lastLoginAt']) &&
+                           incoming().keys().hasOnly(['userId', 'name', 'email', 'profilePhoto', 'primaryPumpId', 'primaryRole', 'pumpMemberships', 'createdAt', 'lastLoginAt']) &&
+                           isValidOwnerPumpLink(userId, incoming())
+                         ) || (
+                           incoming().keys().hasAll(['userId', 'name', 'email', 'primaryPumpId', 'primaryRole', 'pumpMemberships', 'createdAt', 'lastLoginAt']) &&
+                           incoming().keys().hasOnly(['userId', 'name', 'email', 'profilePhoto', 'primaryPumpId', 'primaryRole', 'pumpMemberships', 'createdAt', 'lastLoginAt']) &&
+                           isValidInvitedPumpLink(userId, incoming())
+                         )
+                       );
+
+      allow update: if isValidId(userId) &&
+                       isOwner(userId) &&
+                       incoming().userId == existing().userId &&
+                       incoming().createdAt == existing().createdAt &&
+                       isValidUserProfile(incoming()) &&
+                       (
+                         incoming().diff(existing()).affectedKeys().hasOnly(['name', 'email', 'profilePhoto', 'lastLoginAt']) ||
+                         (
+                           incoming().diff(existing()).affectedKeys().hasOnly(['primaryPumpId', 'primaryRole', 'pumpMemberships', 'lastLoginAt']) &&
+                           (
+                             (
+                               !('primaryPumpId' in existing()) &&
+                               isValidOwnerPumpLink(userId, incoming())
+                             ) ||
+                             isValidMultiJoinedPumpLink(userId, incoming(), existing()) ||
+                             isValidActivePumpSwitch(userId, incoming(), existing()) ||
+                             (
+                               isExistingMembershipInactive(userId, existing()) &&
+                               !('primaryPumpId' in incoming()) &&
+                               !('primaryRole' in incoming())
+                             )
+                           )
+                         )
+                       );
+
+      allow delete: if isValidId(userId) && isOwner(userId);
+    }
+
+    // Petrol Pump Workspaces & Phase 5 Shared Operational Collections
+    match /petrolPumps/{pumpId} {
+      allow get: if isValidPumpId(pumpId) &&
+                    isSignedIn() &&
+                    (
+                      resource == null ||
+                      existing().ownerUid == request.auth.uid ||
+                      isPumpActiveMember(pumpId)
+                    );
+      allow list: if false;
+
+      allow create: if isValidPumpId(pumpId) &&
+                       isSignedIn() &&
+                       incoming().keys().hasAll(['pumpId', 'pumpName', 'ownerUid', 'status', 'createdAt', 'updatedAt']) &&
+                       incoming().keys().hasOnly(['pumpId', 'pumpName', 'address', 'contactNumber', 'ownerUid', 'status', 'createdAt', 'updatedAt']) &&
+                       incoming().ownerUid == request.auth.uid &&
+                       incoming().status == 'ACTIVE' &&
+                       isValidPetrolPump(incoming(), pumpId) &&
+                       (
+                         !exists(/databases/$(database)/documents/users/$(request.auth.uid)) ||
+                         !('primaryPumpId' in get(/databases/$(database)/documents/users/$(request.auth.uid)).data)
+                       ) &&
+                       getAfter(/databases/$(database)/documents/petrolPumps/$(pumpId)/members/$(request.auth.uid)).data.role == 'OWNER' &&
+                       getAfter(/databases/$(database)/documents/users/$(request.auth.uid)).data.primaryPumpId == pumpId;
+
+      allow update: if isValidPumpId(pumpId) &&
+                       isSignedIn() &&
+                       existing().ownerUid == request.auth.uid &&
+                       incoming().pumpId == existing().pumpId &&
+                       incoming().ownerUid == existing().ownerUid &&
+                       incoming().status == existing().status &&
+                       incoming().createdAt == existing().createdAt &&
+                       isValidPetrolPump(incoming(), pumpId) &&
+                       incoming().diff(existing()).affectedKeys().hasOnly(['pumpName', 'address', 'contactNumber', 'updatedAt']);
+
+      allow delete: if false;
+
+      match /members/{memberUid} {
+        allow get: if isValidPumpId(pumpId) &&
+                      isValidId(memberUid) &&
+                      isSignedIn() &&
+                      (
+                        request.auth.uid == memberUid ||
+                        isPumpOwner(pumpId) ||
+                        isPumpActiveMember(pumpId)
+                      );
+        allow list: if isValidPumpId(pumpId) &&
+                       (isPumpOwner(pumpId) || isPumpActiveMember(pumpId));
+
+        allow create: if isValidPumpId(pumpId) &&
+                         isValidId(memberUid) &&
+                         isSignedIn() &&
+                         isValidPumpMember(incoming(), pumpId, memberUid) &&
+                         incoming().status == 'ACTIVE' &&
+                         (
+                           (
+                             memberUid == request.auth.uid &&
+                             incoming().keys().hasAll(['uid', 'pumpId', 'name', 'email', 'emailLower', 'role', 'status', 'permissions', 'joinedAt', 'updatedAt']) &&
+                             incoming().keys().hasOnly(['uid', 'pumpId', 'name', 'email', 'emailLower', 'role', 'status', 'permissions', 'joinedAt', 'updatedAt']) &&
+                             incoming().role == 'OWNER' &&
+                             isValidPermissions(incoming().permissions) &&
+                             !exists(/databases/$(database)/documents/petrolPumps/$(pumpId)) &&
+                             getAfter(/databases/$(database)/documents/petrolPumps/$(pumpId)).data.ownerUid == request.auth.uid
+                           ) ||
+                           (
+                             memberUid == request.auth.uid &&
+                             incoming().keys().hasAll(['uid', 'pumpId', 'name', 'email', 'emailLower', 'role', 'status', 'permissions', 'acceptedInvitationId', 'joinedAt', 'updatedAt']) &&
+                             incoming().keys().hasOnly(['uid', 'pumpId', 'name', 'email', 'emailLower', 'role', 'status', 'permissions', 'acceptedInvitationId', 'joinedAt', 'updatedAt']) &&
+                             incoming().role in ['MANAGER', 'WORKER'] &&
+                             isValidPermissions(incoming().permissions) &&
+                             exists(/databases/$(database)/documents/petrolPumps/$(pumpId)) &&
+                             isVerifiedAcceptanceForMember(incoming(), pumpId, memberUid)
+                           ) ||
+                           (
+                             incoming().keys().hasAll(['uid', 'pumpId', 'name', 'email', 'emailLower', 'role', 'status', 'permissions', 'acceptedRequestId', 'joinedAt', 'updatedAt']) &&
+                             incoming().keys().hasOnly(['uid', 'pumpId', 'name', 'email', 'emailLower', 'role', 'status', 'permissions', 'acceptedRequestId', 'joinedAt', 'updatedAt']) &&
+                             incoming().role in ['MANAGER', 'WORKER'] &&
+                             isValidPermissions(incoming().permissions) &&
+                             exists(/databases/$(database)/documents/petrolPumps/$(pumpId)) &&
+                             isVerifiedOwnerApprovalForMember(incoming(), pumpId, memberUid)
+                           )
+                         );
+
+        allow update: if isValidPumpId(pumpId) &&
+                         isValidId(memberUid) &&
+                         isSignedIn() &&
+                         incoming().uid == existing().uid &&
+                         incoming().pumpId == existing().pumpId &&
+                         incoming().joinedAt == existing().joinedAt &&
+                         isValidPumpMember(incoming(), pumpId, memberUid) &&
+                         isValidPermissions(incoming().permissions) &&
+                         (
+                           (
+                             isPumpOwner(pumpId) &&
+                             memberUid != request.auth.uid &&
+                             existing().role != 'OWNER' &&
+                             incoming().role in ['MANAGER', 'WORKER'] &&
+                             incoming().diff(existing()).affectedKeys().hasOnly(['role', 'permissions', 'status', 'name', 'updatedAt'])
+                           ) ||
+                           (
+                             isPumpOwner(pumpId) &&
+                             memberUid != request.auth.uid &&
+                             existing().role != 'OWNER' &&
+                             incoming().status == 'ACTIVE' &&
+                             incoming().role in ['MANAGER', 'WORKER'] &&
+                             isVerifiedOwnerApprovalForMember(incoming(), pumpId, memberUid) &&
+                             incoming().diff(existing()).affectedKeys().hasOnly(['name', 'email', 'emailLower', 'role', 'status', 'permissions', 'acceptedRequestId', 'updatedAt'])
+                           ) ||
+                           (
+                             memberUid == request.auth.uid &&
+                             existing().role != 'OWNER' &&
+                             existing().status == 'INACTIVE' &&
+                             incoming().status == 'ACTIVE' &&
+                             incoming().role in ['MANAGER', 'WORKER'] &&
+                             isVerifiedAcceptanceForMember(incoming(), pumpId, memberUid) &&
+                             incoming().diff(existing()).affectedKeys().hasOnly(['name', 'email', 'emailLower', 'role', 'status', 'permissions', 'acceptedInvitationId', 'updatedAt'])
+                           )
+                         );
+
+        allow delete: if isValidPumpId(pumpId) &&
+                         isValidId(memberUid) &&
+                         isPumpOwner(pumpId) &&
+                         memberUid != request.auth.uid &&
+                         existing().role != 'OWNER';
+      }
+
+      // Tank Configuration (Opening stock, capacity, low-stock threshold, default rate)
+      match /tankConfig/{fuelType} {
+        allow get, list: if isValidPumpId(pumpId) &&
+                            (isPumpOwner(pumpId) || isPumpActiveMember(pumpId));
+        allow create: if isValidPumpId(pumpId) &&
+                         hasPumpPermission(pumpId, 'canManageSettings') &&
+                         isValidTankConfigDoc(incoming(), pumpId, fuelType) &&
+                         isValidSyncEnvelopeCreate(incoming(), pumpId, pumpId + '_' + fuelType);
+        allow update: if isValidPumpId(pumpId) &&
+                         hasPumpPermission(pumpId, 'canManageSettings') &&
+                         isValidTankConfigDoc(incoming(), pumpId, fuelType) &&
+                         isValidSyncEnvelopeUpdate(incoming(), existing(), pumpId, pumpId + '_' + fuelType);
+        allow delete: if false;
+      }
+
+      // Atomic Transaction-Maintained Fuel Stock Summary
+      match /stockSummary/{fuelType} {
+        allow get, list: if isValidPumpId(pumpId) &&
+                            (isPumpOwner(pumpId) || isPumpActiveMember(pumpId));
+        allow create: if isValidPumpId(pumpId) &&
+                         (
+                           hasPumpPermission(pumpId, 'canManageSettings') ||
+                           hasPumpPermission(pumpId, 'canManageStock') ||
+                           hasPumpPermission(pumpId, 'canRecordSales')
+                         ) &&
+                         isValidStockSummaryDoc(incoming(), pumpId, fuelType);
+        allow update: if isValidPumpId(pumpId) &&
+                         (isPumpOwner(pumpId) || isPumpActiveMember(pumpId)) &&
+                         isValidStockSummaryDoc(incoming(), pumpId, fuelType) &&
+                         (incoming().openingStockLitres == existing().openingStockLitres || hasPumpPermission(pumpId, 'canManageSettings')) &&
+                         (incoming().totalReceivedLitres == existing().totalReceivedLitres || hasPumpPermission(pumpId, 'canManageStock')) &&
+                         (incoming().totalAdjustedLitres == existing().totalAdjustedLitres || hasPumpPermission(pumpId, 'canManageStock')) &&
+                         (incoming().totalSoldLitres == existing().totalSoldLitres || hasPumpPermission(pumpId, 'canRecordSales'));
+        allow delete: if false;
+      }
+
+      // Fuel Sales
+      match /sales/{syncId} {
+        allow get, list: if isValidPumpId(pumpId) &&
+                            (
+                              hasPumpPermission(pumpId, 'canRecordSales') ||
+                              hasPumpPermission(pumpId, 'canViewReports') ||
+                              hasPumpPermission(pumpId, 'canViewProfit')
+                            );
+        allow create: if isValidPumpId(pumpId) &&
+                         hasPumpPermission(pumpId, 'canRecordSales') &&
+                         isValidSaleDoc(incoming()) &&
+                         isValidSyncEnvelopeCreate(incoming(), pumpId, syncId);
+        allow update: if isValidPumpId(pumpId) &&
+                         hasPumpPermission(pumpId, 'canRecordSales') &&
+                         isValidSaleDoc(incoming()) &&
+                         isValidSyncEnvelopeUpdate(incoming(), existing(), pumpId, syncId);
+        allow delete: if isValidPumpId(pumpId) && isEligibleTombstoneDelete(pumpId, existing());
+      }
+
+      // Fuel Deliveries / Refills
+      match /deliveries/{syncId} {
+        allow get, list: if isValidPumpId(pumpId) &&
+                            (
+                              hasPumpPermission(pumpId, 'canManageStock') ||
+                              hasPumpPermission(pumpId, 'canViewReports')
+                            );
+        allow create: if isValidPumpId(pumpId) &&
+                         hasPumpPermission(pumpId, 'canManageStock') &&
+                         isValidDeliveryDoc(incoming()) &&
+                         isValidSyncEnvelopeCreate(incoming(), pumpId, syncId);
+        allow update: if isValidPumpId(pumpId) &&
+                         hasPumpPermission(pumpId, 'canManageStock') &&
+                         isValidDeliveryDoc(incoming()) &&
+                         isValidSyncEnvelopeUpdate(incoming(), existing(), pumpId, syncId);
+        allow delete: if isValidPumpId(pumpId) && isEligibleTombstoneDelete(pumpId, existing());
+      }
+
+      // Manual Stock Dip Adjustments
+      match /stockAdjustments/{syncId} {
+        allow get, list: if isValidPumpId(pumpId) &&
+                            (
+                              hasPumpPermission(pumpId, 'canManageStock') ||
+                              hasPumpPermission(pumpId, 'canViewReports')
+                            );
+        allow create: if isValidPumpId(pumpId) &&
+                         hasPumpPermission(pumpId, 'canManageStock') &&
+                         isValidStockAdjustmentDoc(incoming()) &&
+                         isValidSyncEnvelopeCreate(incoming(), pumpId, syncId);
+        allow update: if isValidPumpId(pumpId) &&
+                         hasPumpPermission(pumpId, 'canManageStock') &&
+                         isValidStockAdjustmentDoc(incoming()) &&
+                         isValidSyncEnvelopeUpdate(incoming(), existing(), pumpId, syncId);
+        allow delete: if isValidPumpId(pumpId) && isEligibleTombstoneDelete(pumpId, existing());
+      }
+
+      // Expenses
+      match /expenses/{syncId} {
+        allow get, list: if isValidPumpId(pumpId) &&
+                            (
+                              hasPumpPermission(pumpId, 'canManageExpenses') ||
+                              hasPumpPermission(pumpId, 'canViewReports') ||
+                              hasPumpPermission(pumpId, 'canViewProfit')
+                            );
+        allow create: if isValidPumpId(pumpId) &&
+                         hasPumpPermission(pumpId, 'canManageExpenses') &&
+                         isValidExpenseDoc(incoming()) &&
+                         isValidSyncEnvelopeCreate(incoming(), pumpId, syncId);
+        allow update: if isValidPumpId(pumpId) &&
+                         hasPumpPermission(pumpId, 'canManageExpenses') &&
+                         isValidExpenseDoc(incoming()) &&
+                         isValidSyncEnvelopeUpdate(incoming(), existing(), pumpId, syncId);
+        allow delete: if isValidPumpId(pumpId) && isEligibleTombstoneDelete(pumpId, existing());
+      }
+
+      // Customer Credit Records
+      match /creditRecords/{syncId} {
+        allow get, list: if isValidPumpId(pumpId) &&
+                            hasPumpPermission(pumpId, 'canManageCredit');
+        allow create: if isValidPumpId(pumpId) &&
+                         hasPumpPermission(pumpId, 'canManageCredit') &&
+                         isValidCreditRecordDoc(incoming()) &&
+                         isValidSyncEnvelopeCreate(incoming(), pumpId, syncId);
+        allow update: if isValidPumpId(pumpId) &&
+                         hasPumpPermission(pumpId, 'canManageCredit') &&
+                         isValidCreditRecordDoc(incoming()) &&
+                         isValidSyncEnvelopeUpdate(incoming(), existing(), pumpId, syncId);
+        allow delete: if isValidPumpId(pumpId) && isEligibleTombstoneDelete(pumpId, existing());
+      }
+
+      // Credit Payments
+      match /creditPayments/{syncId} {
+        allow get, list: if isValidPumpId(pumpId) &&
+                            hasPumpPermission(pumpId, 'canManageCredit');
+        allow create: if isValidPumpId(pumpId) &&
+                         hasPumpPermission(pumpId, 'canManageCredit') &&
+                         isValidCreditPaymentDoc(incoming()) &&
+                         isValidSyncEnvelopeCreate(incoming(), pumpId, syncId);
+        allow update: if isValidPumpId(pumpId) &&
+                         hasPumpPermission(pumpId, 'canManageCredit') &&
+                         isValidCreditPaymentDoc(incoming()) &&
+                         isValidSyncEnvelopeUpdate(incoming(), existing(), pumpId, syncId);
+        allow delete: if isValidPumpId(pumpId) && isEligibleTombstoneDelete(pumpId, existing());
+      }
+
+      // Employees (photoPath excluded by schema & rules)
+      match /employees/{syncId} {
+        allow get, list: if isValidPumpId(pumpId) &&
+                            hasPumpPermission(pumpId, 'canManageEmployees');
+        allow create: if isValidPumpId(pumpId) &&
+                         hasPumpPermission(pumpId, 'canManageEmployees') &&
+                         isValidEmployeeDoc(incoming()) &&
+                         isValidSyncEnvelopeCreate(incoming(), pumpId, syncId);
+        allow update: if isValidPumpId(pumpId) &&
+                         hasPumpPermission(pumpId, 'canManageEmployees') &&
+                         isValidEmployeeDoc(incoming()) &&
+                         isValidSyncEnvelopeUpdate(incoming(), existing(), pumpId, syncId);
+        allow delete: if isValidPumpId(pumpId) && isEligibleTombstoneDelete(pumpId, existing());
+      }
+
+      // Daily Closings
+      match /dailyClosings/{dateKey} {
+        allow get, list: if isValidPumpId(pumpId) &&
+                            hasPumpPermission(pumpId, 'canViewReports');
+        allow create: if isValidPumpId(pumpId) &&
+                         isValidId(dateKey) &&
+                         hasPumpPermission(pumpId, 'canViewReports') &&
+                         isValidDailyClosingDoc(incoming(), dateKey) &&
+                         isValidSyncEnvelopeCreate(incoming(), pumpId, pumpId + '_' + dateKey);
+        allow update: if isValidPumpId(pumpId) &&
+                         isValidId(dateKey) &&
+                         hasPumpPermission(pumpId, 'canViewReports') &&
+                         isValidDailyClosingDoc(incoming(), dateKey) &&
+                         isValidSyncEnvelopeUpdate(incoming(), existing(), pumpId, pumpId + '_' + dateKey);
+        allow delete: if isValidPumpId(pumpId) && isValidId(dateKey) && isEligibleTombstoneDelete(pumpId, existing());
+      }
+
+      // Dealer Margin Configurations
+      match /marginConfigs/{effectiveDateKey} {
+        allow get, list: if isValidPumpId(pumpId) &&
+                            (
+                              hasPumpPermission(pumpId, 'canViewProfit') ||
+                              hasPumpPermission(pumpId, 'canViewReports')
+                            );
+        allow create: if isValidPumpId(pumpId) &&
+                         isValidId(effectiveDateKey) &&
+                         hasPumpPermission(pumpId, 'canViewProfit') &&
+                         isValidMarginConfigDoc(incoming(), effectiveDateKey) &&
+                         isValidSyncEnvelopeCreate(incoming(), pumpId, pumpId + '_' + effectiveDateKey);
+        allow update: if isValidPumpId(pumpId) &&
+                         isValidId(effectiveDateKey) &&
+                         hasPumpPermission(pumpId, 'canViewProfit') &&
+                         isValidMarginConfigDoc(incoming(), effectiveDateKey) &&
+                         isValidSyncEnvelopeUpdate(incoming(), existing(), pumpId, pumpId + '_' + effectiveDateKey);
+        allow delete: if isValidPumpId(pumpId) && isValidId(effectiveDateKey) && isEligibleTombstoneDelete(pumpId, existing());
+      }
+
+      // Other Incomes
+      match /otherIncomes/{syncId} {
+        allow get, list: if isValidPumpId(pumpId) &&
+                            (
+                              hasPumpPermission(pumpId, 'canViewProfit') ||
+                              hasPumpPermission(pumpId, 'canViewReports')
+                            );
+        allow create: if isValidPumpId(pumpId) &&
+                         hasPumpPermission(pumpId, 'canViewProfit') &&
+                         isValidOtherIncomeDoc(incoming()) &&
+                         isValidSyncEnvelopeCreate(incoming(), pumpId, syncId);
+        allow update: if isValidPumpId(pumpId) &&
+                         hasPumpPermission(pumpId, 'canViewProfit') &&
+                         isValidOtherIncomeDoc(incoming()) &&
+                         isValidSyncEnvelopeUpdate(incoming(), existing(), pumpId, syncId);
+        allow delete: if isValidPumpId(pumpId) && isEligibleTombstoneDelete(pumpId, existing());
+      }
+    }
+
+    // Google Email Invitations
+    match /pumpInvitations/{invitationId} {
+      allow get: if isValidId(invitationId) &&
+                    isSignedIn() &&
+                    (
+                      existing().invitedByUid == request.auth.uid ||
+                      isPumpOwner(existing().pumpId) ||
+                      (hasVerifiedEmail() && existing().invitedEmailLower == authEmailLower())
+                    );
+
+      allow list: if isSignedIn() &&
+                     (
+                       existing().invitedByUid == request.auth.uid ||
+                       (hasVerifiedEmail() && existing().invitedEmailLower == authEmailLower())
+                     );
+
+      allow create: if isValidId(invitationId) &&
+                       isSignedIn() &&
+                       incoming().keys().hasAll([
+                         'invitationId', 'pumpId', 'pumpName', 'invitedEmail', 'invitedEmailLower',
+                         'role', 'permissions', 'invitedByUid', 'invitedByName', 'invitedByEmail',
+                         'status', 'invitationToken', 'createdAt', 'updatedAt', 'expiresAt'
+                       ]) &&
+                       incoming().keys().hasOnly([
+                         'invitationId', 'pumpId', 'pumpName', 'invitedEmail', 'invitedEmailLower',
+                         'invitedName', 'role', 'permissions', 'invitedByUid', 'invitedByName', 'invitedByEmail',
+                         'status', 'invitationToken', 'createdAt', 'updatedAt', 'expiresAt'
+                       ]) &&
+                       isValidPumpInvitation(incoming(), invitationId) &&
+                       incoming().invitedByUid == request.auth.uid &&
+                       incoming().status == 'PENDING' &&
+                       incoming().expiresAt > request.time &&
+                       isPumpOwner(incoming().pumpId);
+
+      allow update: if isValidId(invitationId) &&
+                       isSignedIn() &&
+                       (
+                         (
+                           incoming().status == 'CANCELLED' &&
+                           existing().status == 'PENDING' &&
+                           incoming().diff(existing()).affectedKeys().hasOnly(['status', 'updatedAt']) &&
+                           incoming().updatedAt is timestamp &&
+                           incoming().updatedAt <= request.time &&
+                           isPumpOwner(existing().pumpId)
+                         ) ||
+                         (
+                           incoming().status == 'PENDING' &&
+                           existing().status in ['PENDING', 'CANCELLED', 'REJECTED'] &&
+                           incoming().invitationId == existing().invitationId &&
+                           incoming().pumpId == existing().pumpId &&
+                           incoming().invitedEmail == existing().invitedEmail &&
+                           incoming().invitedEmailLower == existing().invitedEmailLower &&
+                           incoming().invitedByUid == existing().invitedByUid &&
+                           incoming().createdAt == existing().createdAt &&
+                           incoming().expiresAt > request.time &&
+                           incoming().diff(existing()).affectedKeys().hasOnly(['status', 'invitationToken', 'expiresAt', 'updatedAt', 'role', 'permissions', 'invitedName', 'pumpName']) &&
+                           isValidPumpInvitation(incoming(), invitationId) &&
+                           isPumpOwner(existing().pumpId)
+                         ) ||
+                         (
+                           incoming().status == 'ACCEPTED' &&
+                           existing().status == 'PENDING' &&
+                           existing().expiresAt > request.time &&
+                           hasVerifiedEmail() &&
+                           existing().invitedEmailLower == authEmailLower() &&
+                           incoming().acceptedByUid == request.auth.uid &&
+                           incoming().respondedAt is timestamp &&
+                           incoming().respondedAt <= request.time &&
+                           incoming().updatedAt is timestamp &&
+                           incoming().updatedAt <= request.time &&
+                           incoming().diff(existing()).affectedKeys().hasOnly(['status', 'acceptedByUid', 'respondedAt', 'updatedAt']) &&
+                           getAfter(/databases/$(database)/documents/petrolPumps/$(existing().pumpId)/members/$(request.auth.uid)).data.status == 'ACTIVE' &&
+                           (
+                             getAfter(/databases/$(database)/documents/petrolPumps/$(existing().pumpId)/members/$(request.auth.uid)).data.role == existing().role ||
+                             (
+                               exists(/databases/$(database)/documents/petrolPumps/$(existing().pumpId)/members/$(request.auth.uid)) &&
+                               get(/databases/$(database)/documents/petrolPumps/$(existing().pumpId)/members/$(request.auth.uid)).data.status == 'ACTIVE'
+                             )
+                           ) &&
+                           getAfter(/databases/$(database)/documents/users/$(request.auth.uid)).data.primaryPumpId == existing().pumpId
+                         ) ||
+                         (
+                           incoming().status == 'REJECTED' &&
+                           existing().status == 'PENDING' &&
+                           hasVerifiedEmail() &&
+                           existing().invitedEmailLower == authEmailLower() &&
+                           incoming().acceptedByUid == request.auth.uid &&
+                           incoming().respondedAt is timestamp &&
+                           incoming().respondedAt <= request.time &&
+                           incoming().updatedAt is timestamp &&
+                           incoming().updatedAt <= request.time &&
+                           incoming().diff(existing()).affectedKeys().hasOnly(['status', 'acceptedByUid', 'respondedAt', 'updatedAt'])
+                         )
+                       );
+
+      allow delete: if isValidId(invitationId) &&
+                       isPumpOwner(existing().pumpId) &&
+                       (
+                         existing().status in ['CANCELLED', 'REJECTED', 'EXPIRED'] ||
+                         existing().expiresAt <= request.time
+                       );
+    }
+
+    // Minimal Non-Sensitive Pump Lookup Directory (direct get by exact PUMP-ID only, listing forbidden)
+    match /pumpDirectory/{pumpId} {
+      allow get: if isValidPumpId(pumpId) && isSignedIn();
+      allow list: if false;
+
+      allow create: if isValidPumpId(pumpId) &&
+                       isSignedIn() &&
+                       isValidPumpDirectoryDoc(incoming(), pumpId) &&
+                       (
+                         isPumpOwner(pumpId) ||
+                         getAfter(/databases/$(database)/documents/petrolPumps/$(pumpId)).data.ownerUid == request.auth.uid
+                       );
+
+      allow update: if isValidPumpId(pumpId) &&
+                       isSignedIn() &&
+                       isPumpOwner(pumpId) &&
+                       isValidPumpDirectoryDoc(incoming(), pumpId);
+
+      allow delete: if false;
+    }
+
+    // Owner-Generated Expiring & Revocable QR Invitations
+    match /pumpQrInvitations/{qrId} {
+      allow get: if isValidId(qrId) && isSignedIn();
+      allow list: if isSignedIn() && isPumpOwner(existing().pumpId);
+
+      allow create: if isValidId(qrId) &&
+                       isSignedIn() &&
+                       isValidQrInvitationDoc(incoming(), qrId) &&
+                       incoming().createdByUid == request.auth.uid &&
+                       incoming().status == 'ACTIVE' &&
+                       incoming().expiresAt > request.time &&
+                       isPumpOwner(incoming().pumpId);
+
+      allow update: if isValidId(qrId) &&
+                       isSignedIn() &&
+                       isPumpOwner(existing().pumpId) &&
+                       incoming().qrId == existing().qrId &&
+                       incoming().pumpId == existing().pumpId &&
+                       incoming().createdByUid == existing().createdByUid &&
+                       incoming().createdAt == existing().createdAt &&
+                       isValidQrInvitationDoc(incoming(), qrId) &&
+                       incoming().diff(existing()).affectedKeys().hasOnly(['status', 'pumpName', 'defaultRole', 'defaultPermissions', 'expiresAt', 'updatedAt']);
+
+      allow delete: if isValidId(qrId) &&
+                       isPumpOwner(existing().pumpId) &&
+                       (
+                         existing().status == 'REVOKED' ||
+                         existing().expiresAt <= request.time
+                       );
+    }
+
+    // Worker Join Requests via QR Code or Petrol Pump ID (Owner approval strictly required)
+    match /pumpAccessRequests/{requestId} {
+      allow get: if isValidId(requestId) &&
+                    isSignedIn() &&
+                    (
+                      existing().requesterUid == request.auth.uid ||
+                      isPumpOwner(existing().pumpId)
+                    );
+
+      allow list: if isSignedIn() &&
+                     (
+                       existing().requesterUid == request.auth.uid ||
+                       isPumpOwner(existing().pumpId)
+                     );
+
+      allow create: if isValidId(requestId) &&
+                       hasVerifiedEmail() &&
+                       isValidPumpAccessRequestDoc(incoming(), requestId) &&
+                       incoming().requesterUid == request.auth.uid &&
+                       incoming().requesterEmailLower == authEmailLower() &&
+                       incoming().status == 'PENDING' &&
+                       !('reviewedByUid' in incoming()) &&
+                       !('reviewedAt' in incoming()) &&
+                       !('assignedRole' in incoming()) &&
+                       !('assignedPermissions' in incoming()) &&
+                       exists(/databases/$(database)/documents/petrolPumps/$(incoming().pumpId)) &&
+                       get(/databases/$(database)/documents/petrolPumps/$(incoming().pumpId)).data.status == 'ACTIVE' &&
+                       get(/databases/$(database)/documents/petrolPumps/$(incoming().pumpId)).data.ownerUid != request.auth.uid &&
+                       !isPumpActiveMember(incoming().pumpId) &&
+                       (
+                         incoming().source == 'PUMP_ID' ||
+                         (
+                           incoming().source == 'QR_CODE' &&
+                           'qrId' in incoming() &&
+                           'qrToken' in incoming() &&
+                           exists(/databases/$(database)/documents/pumpQrInvitations/$(incoming().qrId)) &&
+                           get(/databases/$(database)/documents/pumpQrInvitations/$(incoming().qrId)).data.pumpId == incoming().pumpId &&
+                           get(/databases/$(database)/documents/pumpQrInvitations/$(incoming().qrId)).data.qrToken == incoming().qrToken &&
+                           get(/databases/$(database)/documents/pumpQrInvitations/$(incoming().qrId)).data.status == 'ACTIVE' &&
+                           get(/databases/$(database)/documents/pumpQrInvitations/$(incoming().qrId)).data.expiresAt > request.time
+                         )
+                       );
+
+      allow update: if isValidId(requestId) &&
+                       isSignedIn() &&
+                       existing().status == 'PENDING' &&
+                       incoming().requestId == existing().requestId &&
+                       incoming().pumpId == existing().pumpId &&
+                       incoming().requesterUid == existing().requesterUid &&
+                       incoming().requesterEmailLower == existing().requesterEmailLower &&
+                       incoming().source == existing().source &&
+                       incoming().createdAt == existing().createdAt &&
+                       (
+                         (
+                           incoming().status == 'CANCELLED' &&
+                           existing().requesterUid == request.auth.uid &&
+                           incoming().diff(existing()).affectedKeys().hasOnly(['status', 'updatedAt'])
+                         ) ||
+                         (
+                           incoming().status == 'APPROVED' &&
+                           isPumpOwner(existing().pumpId) &&
+                           incoming().reviewedByUid == request.auth.uid &&
+                           incoming().reviewedAt is timestamp &&
+                           incoming().reviewedAt <= request.time &&
+                           incoming().assignedRole in ['MANAGER', 'WORKER'] &&
+                           isValidPermissions(incoming().assignedPermissions) &&
+                           incoming().diff(existing()).affectedKeys().hasOnly(['status', 'assignedRole', 'assignedPermissions', 'reviewedByUid', 'reviewedAt', 'updatedAt']) &&
+                           isAfterMemberMatchingApproval(
+                             getAfter(/databases/$(database)/documents/petrolPumps/$(existing().pumpId)/members/$(existing().requesterUid)).data,
+                             incoming()
+                           )
+                         ) ||
+                         (
+                           incoming().status == 'REJECTED' &&
+                           isPumpOwner(existing().pumpId) &&
+                           incoming().reviewedByUid == request.auth.uid &&
+                           incoming().reviewedAt is timestamp &&
+                           incoming().reviewedAt <= request.time &&
+                           incoming().diff(existing()).affectedKeys().hasOnly(['status', 'reviewedByUid', 'reviewedAt', 'updatedAt'])
+                         )
+                       ) &&
+                       isValidPumpAccessRequestDoc(incoming(), requestId);
+
+      allow delete: if isValidId(requestId) &&
+                       isSignedIn() &&
+                       (
+                         (
+                           existing().requesterUid == request.auth.uid &&
+                           existing().status in ['CANCELLED', 'REJECTED']
+                         ) ||
+                         (
+                           isPumpOwner(existing().pumpId) &&
+                           existing().status in ['CANCELLED', 'REJECTED']
+                         )
+                       );
+    }
+  }
+}

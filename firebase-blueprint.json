@@ -1,0 +1,699 @@
+{
+  "entities": {
+    "UserProfile": {
+      "title": "UserProfile",
+      "description": "Authenticated Google user profile and linked petrol pump workspace metadata stored per Firebase Auth UID.",
+      "type": "object",
+      "properties": {
+        "userId": {
+          "type": "string",
+          "description": "Firebase Authentication UID matching the document ID."
+        },
+        "name": {
+          "type": "string",
+          "description": "User display name from Google Account."
+        },
+        "email": {
+          "type": "string",
+          "format": "email",
+          "description": "User email address from Google Account."
+        },
+        "profilePhoto": {
+          "type": "string",
+          "format": "uri",
+          "description": "Optional Google profile photo URL."
+        },
+        "primaryPumpId": {
+          "type": "string",
+          "description": "Optional linked Petrol Pump ID assigned via atomic owner registration or verified invitation acceptance."
+        },
+        "primaryRole": {
+          "type": "string",
+          "enum": ["OWNER", "MANAGER", "WORKER"],
+          "description": "Optional workspace role in the primary linked petrol pump."
+        },
+        "pumpMemberships": {
+          "type": "object",
+          "description": "Optional bounded map keyed by pumpId storing workspace membership summaries."
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp written once on profile creation via FieldValue.serverTimestamp()."
+        },
+        "lastLoginAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp updated on login via FieldValue.serverTimestamp()."
+        }
+      },
+      "required": ["userId", "name", "email", "createdAt", "lastLoginAt"]
+    },
+    "PetrolPump": {
+      "title": "PetrolPump",
+      "description": "Registered petrol pump workspace with permanent auto-generated PUMP-ID and owner metadata.",
+      "type": "object",
+      "properties": {
+        "pumpId": {
+          "type": "string",
+          "description": "Auto-generated unique Petrol Pump ID (e.g. PUMP-7K92X4B8) matching the document ID."
+        },
+        "pumpName": {
+          "type": "string",
+          "description": "Required petrol pump station name."
+        },
+        "address": {
+          "type": "string",
+          "description": "Optional petrol pump address or location."
+        },
+        "contactNumber": {
+          "type": "string",
+          "description": "Optional station contact phone number."
+        },
+        "ownerUid": {
+          "type": "string",
+          "description": "Firebase Auth UID of the registered owner."
+        },
+        "status": {
+          "type": "string",
+          "enum": ["ACTIVE", "INACTIVE"],
+          "description": "Workspace operational status."
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp written once on registration via FieldValue.serverTimestamp()."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp updated on owner metadata edits via FieldValue.serverTimestamp()."
+        }
+      },
+      "required": ["pumpId", "pumpName", "ownerUid", "status", "createdAt", "updatedAt"]
+    },
+    "MemberPermissions": {
+      "title": "MemberPermissions",
+      "description": "Granular feature permissions assigned to a petrol pump member or invitation.",
+      "type": "object",
+      "properties": {
+        "canRecordSales": { "type": "boolean" },
+        "canManageStock": { "type": "boolean" },
+        "canManageExpenses": { "type": "boolean" },
+        "canManageCredit": { "type": "boolean" },
+        "canViewReports": { "type": "boolean" },
+        "canViewProfit": { "type": "boolean" },
+        "canManageEmployees": { "type": "boolean" },
+        "canManageSettings": { "type": "boolean" }
+      },
+      "required": [
+        "canRecordSales",
+        "canManageStock",
+        "canManageExpenses",
+        "canManageCredit",
+        "canViewReports",
+        "canViewProfit",
+        "canManageEmployees",
+        "canManageSettings"
+      ]
+    },
+    "PumpMember": {
+      "title": "PumpMember",
+      "description": "Role-based and permission-scoped membership record inside a petrol pump workspace.",
+      "type": "object",
+      "properties": {
+        "uid": { "type": "string" },
+        "pumpId": { "type": "string" },
+        "name": { "type": "string" },
+        "email": { "type": "string", "format": "email" },
+        "emailLower": { "type": "string", "format": "email" },
+        "role": { "type": "string", "enum": ["OWNER", "MANAGER", "WORKER"] },
+        "status": { "type": "string", "enum": ["ACTIVE", "INACTIVE"] },
+        "permissions": { "type": "object" },
+        "acceptedInvitationId": { "type": "string" },
+        "acceptedRequestId": { "type": "string" },
+        "joinedAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["uid", "pumpId", "name", "email", "emailLower", "role", "status", "permissions", "joinedAt", "updatedAt"]
+    },
+    "PumpInvitation": {
+      "title": "PumpInvitation",
+      "description": "Cryptographically tokenized Google email invitation linking an invited user to an owner's petrol pump.",
+      "type": "object",
+      "properties": {
+        "invitationId": { "type": "string" },
+        "pumpId": { "type": "string" },
+        "pumpName": { "type": "string" },
+        "invitedEmail": { "type": "string", "format": "email" },
+        "invitedEmailLower": { "type": "string", "format": "email" },
+        "invitedName": { "type": "string" },
+        "role": { "type": "string", "enum": ["MANAGER", "WORKER"] },
+        "permissions": { "type": "object" },
+        "invitedByUid": { "type": "string" },
+        "invitedByName": { "type": "string" },
+        "invitedByEmail": { "type": "string", "format": "email" },
+        "status": { "type": "string", "enum": ["PENDING", "ACCEPTED", "REJECTED", "CANCELLED"] },
+        "invitationToken": { "type": "string" },
+        "acceptedByUid": { "type": "string" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" },
+        "expiresAt": { "type": "string", "format": "date-time" },
+        "respondedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": [
+        "invitationId",
+        "pumpId",
+        "pumpName",
+        "invitedEmail",
+        "invitedEmailLower",
+        "role",
+        "permissions",
+        "invitedByUid",
+        "invitedByName",
+        "invitedByEmail",
+        "status",
+        "invitationToken",
+        "createdAt",
+        "updatedAt",
+        "expiresAt"
+      ]
+    },
+    "PumpTankConfig": {
+      "title": "PumpTankConfig",
+      "description": "Synced tank configuration per fuel type (opening stock, capacity, alert threshold, default rate).",
+      "type": "object",
+      "properties": {
+        "syncId": { "type": "string" },
+        "pumpId": { "type": "string" },
+        "fuelType": { "type": "string", "enum": ["PETROL", "DIESEL"] },
+        "capacityLitres": { "type": "number" },
+        "openingStockLitres": { "type": "number" },
+        "lowStockLimitLitres": { "type": "number" },
+        "defaultPricePerLitre": { "type": "number" },
+        "lastUpdatedMillis": { "type": "integer" },
+        "deleted": { "type": "boolean" },
+        "clientCreatedAt": { "type": "integer" },
+        "clientUpdatedAt": { "type": "integer" },
+        "createdByUid": { "type": "string" },
+        "createdByName": { "type": "string" },
+        "updatedByUid": { "type": "string" },
+        "updatedByName": { "type": "string" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": [
+        "syncId", "pumpId", "fuelType", "capacityLitres", "openingStockLitres",
+        "lowStockLimitLitres", "defaultPricePerLitre", "lastUpdatedMillis",
+        "deleted", "clientCreatedAt", "clientUpdatedAt",
+        "createdByUid", "createdByName", "updatedByUid", "updatedByName", "createdAt", "updatedAt"
+      ]
+    },
+    "PumpStockSummary": {
+      "title": "PumpStockSummary",
+      "description": "Transaction-synchronized cumulative fuel stock summary per fuel type.",
+      "type": "object",
+      "properties": {
+        "pumpId": { "type": "string" },
+        "fuelType": { "type": "string", "enum": ["PETROL", "DIESEL"] },
+        "openingStockLitres": { "type": "number" },
+        "totalReceivedLitres": { "type": "number" },
+        "totalSoldLitres": { "type": "number" },
+        "totalAdjustedLitres": { "type": "number" },
+        "currentStockLitres": { "type": "number" },
+        "lastEventSyncId": { "type": "string" },
+        "updatedByUid": { "type": "string" },
+        "updatedByName": { "type": "string" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": [
+        "pumpId", "fuelType", "openingStockLitres", "totalReceivedLitres",
+        "totalSoldLitres", "totalAdjustedLitres", "currentStockLitres",
+        "lastEventSyncId", "updatedByUid", "updatedByName", "updatedAt"
+      ]
+    },
+    "PumpFuelSale": {
+      "title": "PumpFuelSale",
+      "description": "Synced fuel sale transaction with soft-delete tombstone and audit metadata.",
+      "type": "object",
+      "properties": {
+        "syncId": { "type": "string" },
+        "pumpId": { "type": "string" },
+        "fuelType": { "type": "string", "enum": ["PETROL", "DIESEL"] },
+        "litresSold": { "type": "number" },
+        "totalAmount": { "type": "number" },
+        "paymentMethod": { "type": "string", "enum": ["CASH", "UPI", "CARD", "CREDIT"] },
+        "timestampMillis": { "type": "integer" },
+        "note": { "type": "string" },
+        "deleted": { "type": "boolean" },
+        "deletedAtMillis": { "type": "integer" },
+        "deletedByUid": { "type": "string" },
+        "clientCreatedAt": { "type": "integer" },
+        "clientUpdatedAt": { "type": "integer" },
+        "createdByUid": { "type": "string" },
+        "createdByName": { "type": "string" },
+        "updatedByUid": { "type": "string" },
+        "updatedByName": { "type": "string" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": [
+        "syncId", "pumpId", "fuelType", "litresSold", "totalAmount", "paymentMethod",
+        "timestampMillis", "note", "deleted", "clientCreatedAt", "clientUpdatedAt",
+        "createdByUid", "createdByName", "updatedByUid", "updatedByName", "createdAt", "updatedAt"
+      ]
+    },
+    "PumpFuelDelivery": {
+      "title": "PumpFuelDelivery",
+      "description": "Synced fuel delivery/refill record with soft-delete tombstone and audit metadata.",
+      "type": "object",
+      "properties": {
+        "syncId": { "type": "string" },
+        "pumpId": { "type": "string" },
+        "fuelType": { "type": "string", "enum": ["PETROL", "DIESEL"] },
+        "litresReceived": { "type": "number" },
+        "purchaseAmount": { "type": "number" },
+        "timestampMillis": { "type": "integer" },
+        "note": { "type": "string" },
+        "deleted": { "type": "boolean" },
+        "deletedAtMillis": { "type": "integer" },
+        "deletedByUid": { "type": "string" },
+        "clientCreatedAt": { "type": "integer" },
+        "clientUpdatedAt": { "type": "integer" },
+        "createdByUid": { "type": "string" },
+        "createdByName": { "type": "string" },
+        "updatedByUid": { "type": "string" },
+        "updatedByName": { "type": "string" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": [
+        "syncId", "pumpId", "fuelType", "litresReceived", "purchaseAmount",
+        "timestampMillis", "note", "deleted", "clientCreatedAt", "clientUpdatedAt",
+        "createdByUid", "createdByName", "updatedByUid", "updatedByName", "createdAt", "updatedAt"
+      ]
+    },
+    "PumpStockAdjustment": {
+      "title": "PumpStockAdjustment",
+      "description": "Synced manual tank dip adjustment record.",
+      "type": "object",
+      "properties": {
+        "syncId": { "type": "string" },
+        "pumpId": { "type": "string" },
+        "fuelType": { "type": "string", "enum": ["PETROL", "DIESEL"] },
+        "previousStockLitres": { "type": "number" },
+        "newStockLitres": { "type": "number" },
+        "deltaLitres": { "type": "number" },
+        "timestampMillis": { "type": "integer" },
+        "reason": { "type": "string" },
+        "deleted": { "type": "boolean" },
+        "deletedAtMillis": { "type": "integer" },
+        "deletedByUid": { "type": "string" },
+        "clientCreatedAt": { "type": "integer" },
+        "clientUpdatedAt": { "type": "integer" },
+        "createdByUid": { "type": "string" },
+        "createdByName": { "type": "string" },
+        "updatedByUid": { "type": "string" },
+        "updatedByName": { "type": "string" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": [
+        "syncId", "pumpId", "fuelType", "previousStockLitres", "newStockLitres", "deltaLitres",
+        "timestampMillis", "reason", "deleted", "clientCreatedAt", "clientUpdatedAt",
+        "createdByUid", "createdByName", "updatedByUid", "updatedByName", "createdAt", "updatedAt"
+      ]
+    },
+    "PumpExpense": {
+      "title": "PumpExpense",
+      "description": "Synced pump expense record.",
+      "type": "object",
+      "properties": {
+        "syncId": { "type": "string" },
+        "pumpId": { "type": "string" },
+        "category": { "type": "string" },
+        "amount": { "type": "number" },
+        "paymentMethod": { "type": "string", "enum": ["CASH", "UPI", "CARD", "CREDIT"] },
+        "dateMillis": { "type": "integer" },
+        "description": { "type": "string" },
+        "deleted": { "type": "boolean" },
+        "deletedAtMillis": { "type": "integer" },
+        "deletedByUid": { "type": "string" },
+        "clientCreatedAt": { "type": "integer" },
+        "clientUpdatedAt": { "type": "integer" },
+        "createdByUid": { "type": "string" },
+        "createdByName": { "type": "string" },
+        "updatedByUid": { "type": "string" },
+        "updatedByName": { "type": "string" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": [
+        "syncId", "pumpId", "category", "amount", "paymentMethod", "dateMillis", "description",
+        "deleted", "clientCreatedAt", "clientUpdatedAt",
+        "createdByUid", "createdByName", "updatedByUid", "updatedByName", "createdAt", "updatedAt"
+      ]
+    },
+    "PumpCreditRecord": {
+      "title": "PumpCreditRecord",
+      "description": "Synced customer credit record.",
+      "type": "object",
+      "properties": {
+        "syncId": { "type": "string" },
+        "pumpId": { "type": "string" },
+        "personName": { "type": "string" },
+        "phoneNumber": { "type": "string" },
+        "creditAmount": { "type": "number" },
+        "creditDateMillis": { "type": "integer" },
+        "description": { "type": "string" },
+        "createdAtMillis": { "type": "integer" },
+        "deleted": { "type": "boolean" },
+        "deletedAtMillis": { "type": "integer" },
+        "deletedByUid": { "type": "string" },
+        "clientCreatedAt": { "type": "integer" },
+        "clientUpdatedAt": { "type": "integer" },
+        "createdByUid": { "type": "string" },
+        "createdByName": { "type": "string" },
+        "updatedByUid": { "type": "string" },
+        "updatedByName": { "type": "string" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": [
+        "syncId", "pumpId", "personName", "phoneNumber", "creditAmount", "creditDateMillis",
+        "description", "createdAtMillis", "deleted", "clientCreatedAt", "clientUpdatedAt",
+        "createdByUid", "createdByName", "updatedByUid", "updatedByName", "createdAt", "updatedAt"
+      ]
+    },
+    "PumpCreditPayment": {
+      "title": "PumpCreditPayment",
+      "description": "Synced payment against a customer credit record linked by creditSyncId.",
+      "type": "object",
+      "properties": {
+        "syncId": { "type": "string" },
+        "pumpId": { "type": "string" },
+        "creditSyncId": { "type": "string" },
+        "amountPaid": { "type": "number" },
+        "paymentDateMillis": { "type": "integer" },
+        "note": { "type": "string" },
+        "deleted": { "type": "boolean" },
+        "deletedAtMillis": { "type": "integer" },
+        "deletedByUid": { "type": "string" },
+        "clientCreatedAt": { "type": "integer" },
+        "clientUpdatedAt": { "type": "integer" },
+        "createdByUid": { "type": "string" },
+        "createdByName": { "type": "string" },
+        "updatedByUid": { "type": "string" },
+        "updatedByName": { "type": "string" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": [
+        "syncId", "pumpId", "creditSyncId", "amountPaid", "paymentDateMillis", "note",
+        "deleted", "clientCreatedAt", "clientUpdatedAt",
+        "createdByUid", "createdByName", "updatedByUid", "updatedByName", "createdAt", "updatedAt"
+      ]
+    },
+    "PumpEmployee": {
+      "title": "PumpEmployee",
+      "description": "Synced station staff record (excludes local device photoPath).",
+      "type": "object",
+      "properties": {
+        "syncId": { "type": "string" },
+        "pumpId": { "type": "string" },
+        "name": { "type": "string" },
+        "phone": { "type": "string" },
+        "role": { "type": "string" },
+        "salaryAmount": { "type": "number" },
+        "salaryCycle": { "type": "string" },
+        "status": { "type": "string", "enum": ["ACTIVE", "ON_LEAVE", "INACTIVE"] },
+        "joinedDateMillis": { "type": "integer" },
+        "deleted": { "type": "boolean" },
+        "deletedAtMillis": { "type": "integer" },
+        "deletedByUid": { "type": "string" },
+        "clientCreatedAt": { "type": "integer" },
+        "clientUpdatedAt": { "type": "integer" },
+        "createdByUid": { "type": "string" },
+        "createdByName": { "type": "string" },
+        "updatedByUid": { "type": "string" },
+        "updatedByName": { "type": "string" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": [
+        "syncId", "pumpId", "name", "phone", "role", "salaryAmount", "salaryCycle", "status",
+        "joinedDateMillis", "deleted", "clientCreatedAt", "clientUpdatedAt",
+        "createdByUid", "createdByName", "updatedByUid", "updatedByName", "createdAt", "updatedAt"
+      ]
+    },
+    "PumpDailyClosing": {
+      "title": "PumpDailyClosing",
+      "description": "Synced daily shift closing snapshot keyed by dateKey.",
+      "type": "object",
+      "properties": {
+        "syncId": { "type": "string" },
+        "pumpId": { "type": "string" },
+        "dateKey": { "type": "string" },
+        "dateMillis": { "type": "integer" },
+        "petrolOpening": { "type": "number" },
+        "petrolReceived": { "type": "number" },
+        "petrolSold": { "type": "number" },
+        "petrolClosing": { "type": "number" },
+        "dieselOpening": { "type": "number" },
+        "dieselReceived": { "type": "number" },
+        "dieselSold": { "type": "number" },
+        "dieselClosing": { "type": "number" },
+        "totalSalesAmount": { "type": "number" },
+        "cashSales": { "type": "number" },
+        "upiSales": { "type": "number" },
+        "cardSales": { "type": "number" },
+        "creditSales": { "type": "number" },
+        "totalExpenses": { "type": "number" },
+        "closedAtMillis": { "type": "integer" },
+        "note": { "type": "string" },
+        "deleted": { "type": "boolean" },
+        "clientCreatedAt": { "type": "integer" },
+        "clientUpdatedAt": { "type": "integer" },
+        "createdByUid": { "type": "string" },
+        "createdByName": { "type": "string" },
+        "updatedByUid": { "type": "string" },
+        "updatedByName": { "type": "string" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": [
+        "syncId", "pumpId", "dateKey", "dateMillis",
+        "petrolOpening", "petrolReceived", "petrolSold", "petrolClosing",
+        "dieselOpening", "dieselReceived", "dieselSold", "dieselClosing",
+        "totalSalesAmount", "cashSales", "upiSales", "cardSales", "creditSales",
+        "totalExpenses", "closedAtMillis", "note", "deleted", "clientCreatedAt", "clientUpdatedAt",
+        "createdByUid", "createdByName", "updatedByUid", "updatedByName", "createdAt", "updatedAt"
+      ]
+    },
+    "PumpMarginConfig": {
+      "title": "PumpMarginConfig",
+      "description": "Synced dealer fuel margin configuration keyed by effectiveDateKey.",
+      "type": "object",
+      "properties": {
+        "syncId": { "type": "string" },
+        "pumpId": { "type": "string" },
+        "effectiveDateKey": { "type": "string" },
+        "effectiveFromMillis": { "type": "integer" },
+        "petrolMarginPerLitre": { "type": "number" },
+        "dieselMarginPerLitre": { "type": "number" },
+        "updatedAtMillis": { "type": "integer" },
+        "note": { "type": "string" },
+        "deleted": { "type": "boolean" },
+        "deletedAtMillis": { "type": "integer" },
+        "deletedByUid": { "type": "string" },
+        "clientCreatedAt": { "type": "integer" },
+        "clientUpdatedAt": { "type": "integer" },
+        "createdByUid": { "type": "string" },
+        "createdByName": { "type": "string" },
+        "updatedByUid": { "type": "string" },
+        "updatedByName": { "type": "string" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": [
+        "syncId", "pumpId", "effectiveDateKey", "effectiveFromMillis",
+        "petrolMarginPerLitre", "dieselMarginPerLitre", "updatedAtMillis", "note",
+        "deleted", "clientCreatedAt", "clientUpdatedAt",
+        "createdByUid", "createdByName", "updatedByUid", "updatedByName", "createdAt", "updatedAt"
+      ]
+    },
+    "PumpOtherIncome": {
+      "title": "PumpOtherIncome",
+      "description": "Synced non-fuel income entry.",
+      "type": "object",
+      "properties": {
+        "syncId": { "type": "string" },
+        "pumpId": { "type": "string" },
+        "source": { "type": "string" },
+        "amount": { "type": "number" },
+        "dateMillis": { "type": "integer" },
+        "note": { "type": "string" },
+        "deleted": { "type": "boolean" },
+        "deletedAtMillis": { "type": "integer" },
+        "deletedByUid": { "type": "string" },
+        "clientCreatedAt": { "type": "integer" },
+        "clientUpdatedAt": { "type": "integer" },
+        "createdByUid": { "type": "string" },
+        "createdByName": { "type": "string" },
+        "updatedByUid": { "type": "string" },
+        "updatedByName": { "type": "string" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": [
+        "syncId", "pumpId", "source", "amount", "dateMillis", "note",
+        "deleted", "clientCreatedAt", "clientUpdatedAt",
+        "createdByUid", "createdByName", "updatedByUid", "updatedByName", "createdAt", "updatedAt"
+      ]
+    },
+    "PumpDirectory": {
+      "title": "PumpDirectory",
+      "description": "Minimal non-sensitive public-lookup record by exact PUMP-ID for worker join previews without exposing owner or station private data.",
+      "type": "object",
+      "properties": {
+        "pumpId": { "type": "string" },
+        "pumpName": { "type": "string" },
+        "status": { "type": "string", "enum": ["ACTIVE", "INACTIVE"] },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["pumpId", "pumpName", "status", "updatedAt"]
+    },
+    "PumpQrInvitation": {
+      "title": "PumpQrInvitation",
+      "description": "Owner-generated revocable and expiring QR invitation reference containing non-sensitive join metadata.",
+      "type": "object",
+      "properties": {
+        "qrId": { "type": "string" },
+        "pumpId": { "type": "string" },
+        "pumpName": { "type": "string" },
+        "qrToken": { "type": "string" },
+        "defaultRole": { "type": "string", "enum": ["MANAGER", "WORKER"] },
+        "defaultPermissions": { "type": "object" },
+        "status": { "type": "string", "enum": ["ACTIVE", "REVOKED"] },
+        "createdByUid": { "type": "string" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" },
+        "expiresAt": { "type": "string", "format": "date-time" }
+      },
+      "required": [
+        "qrId", "pumpId", "pumpName", "qrToken", "defaultRole",
+        "defaultPermissions", "status", "createdByUid", "createdAt", "updatedAt", "expiresAt"
+      ]
+    },
+    "PumpAccessRequest": {
+      "title": "PumpAccessRequest",
+      "description": "Worker join request submitted via Petrol Pump ID or QR Code, requiring explicit owner approval.",
+      "type": "object",
+      "properties": {
+        "requestId": { "type": "string" },
+        "pumpId": { "type": "string" },
+        "pumpName": { "type": "string" },
+        "requesterUid": { "type": "string" },
+        "requesterName": { "type": "string" },
+        "requesterEmail": { "type": "string", "format": "email" },
+        "requesterEmailLower": { "type": "string", "format": "email" },
+        "requesterPhotoUrl": { "type": "string" },
+        "requestedRole": { "type": "string", "enum": ["MANAGER", "WORKER"] },
+        "assignedRole": { "type": "string", "enum": ["MANAGER", "WORKER"] },
+        "assignedPermissions": { "type": "object" },
+        "source": { "type": "string", "enum": ["QR_CODE", "PUMP_ID"] },
+        "qrId": { "type": "string" },
+        "qrToken": { "type": "string" },
+        "note": { "type": "string" },
+        "status": { "type": "string", "enum": ["PENDING", "APPROVED", "REJECTED", "CANCELLED"] },
+        "reviewedByUid": { "type": "string" },
+        "reviewedAt": { "type": "string", "format": "date-time" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": [
+        "requestId", "pumpId", "pumpName", "requesterUid", "requesterName",
+        "requesterEmail", "requesterEmailLower", "requestedRole", "source",
+        "status", "createdAt", "updatedAt"
+      ]
+    }
+  },
+  "firestore": {
+    "/users/{userId}": {
+      "schema": { "$ref": "#/entities/UserProfile" },
+      "description": "Private user profile documents keyed by Firebase Auth UID."
+    },
+    "/petrolPumps/{pumpId}": {
+      "schema": { "$ref": "#/entities/PetrolPump" },
+      "description": "Petrol pump workspaces keyed by auto-generated unique PUMP ID."
+    },
+    "/petrolPumps/{pumpId}/members/{memberUid}": {
+      "schema": { "$ref": "#/entities/PumpMember" },
+      "description": "Memberships and permissions per petrol pump workspace keyed by member Firebase Auth UID."
+    },
+    "/petrolPumps/{pumpId}/tankConfig/{fuelType}": {
+      "schema": { "$ref": "#/entities/PumpTankConfig" },
+      "description": "Per-fuel tank configuration (opening stock, capacities, low-stock alerts, default rates)."
+    },
+    "/petrolPumps/{pumpId}/stockSummary/{fuelType}": {
+      "schema": { "$ref": "#/entities/PumpStockSummary" },
+      "description": "Atomic transaction-maintained stock summary per fuel type."
+    },
+    "/petrolPumps/{pumpId}/sales/{syncId}": {
+      "schema": { "$ref": "#/entities/PumpFuelSale" },
+      "description": "Shared real-time fuel sales ledger."
+    },
+    "/petrolPumps/{pumpId}/deliveries/{syncId}": {
+      "schema": { "$ref": "#/entities/PumpFuelDelivery" },
+      "description": "Shared real-time fuel deliveries/refills ledger."
+    },
+    "/petrolPumps/{pumpId}/stockAdjustments/{syncId}": {
+      "schema": { "$ref": "#/entities/PumpStockAdjustment" },
+      "description": "Shared manual tank dip adjustment records."
+    },
+    "/petrolPumps/{pumpId}/expenses/{syncId}": {
+      "schema": { "$ref": "#/entities/PumpExpense" },
+      "description": "Shared petrol pump expenses."
+    },
+    "/petrolPumps/{pumpId}/creditRecords/{syncId}": {
+      "schema": { "$ref": "#/entities/PumpCreditRecord" },
+      "description": "Shared customer credit records."
+    },
+    "/petrolPumps/{pumpId}/creditPayments/{syncId}": {
+      "schema": { "$ref": "#/entities/PumpCreditPayment" },
+      "description": "Shared credit payment receipts linked to creditRecords via creditSyncId."
+    },
+    "/petrolPumps/{pumpId}/employees/{syncId}": {
+      "schema": { "$ref": "#/entities/PumpEmployee" },
+      "description": "Shared station staff records (photos excluded and kept device-local)."
+    },
+    "/petrolPumps/{pumpId}/dailyClosings/{dateKey}": {
+      "schema": { "$ref": "#/entities/PumpDailyClosing" },
+      "description": "Shared daily shift closings."
+    },
+    "/petrolPumps/{pumpId}/marginConfigs/{effectiveDateKey}": {
+      "schema": { "$ref": "#/entities/PumpMarginConfig" },
+      "description": "Shared dealer fuel margins."
+    },
+    "/petrolPumps/{pumpId}/otherIncomes/{syncId}": {
+      "schema": { "$ref": "#/entities/PumpOtherIncome" },
+      "description": "Shared non-fuel income entries."
+    },
+    "/pumpInvitations/{invitationId}": {
+      "schema": { "$ref": "#/entities/PumpInvitation" },
+      "description": "Google email invitations scoped strictly to the inviting pump owner and verified invited Google email."
+    },
+    "/pumpDirectory/{pumpId}": {
+      "schema": { "$ref": "#/entities/PumpDirectory" },
+      "description": "Non-sensitive direct-get directory for Pump ID join previews (no list/browse access)."
+    },
+    "/pumpQrInvitations/{qrId}": {
+      "schema": { "$ref": "#/entities/PumpQrInvitation" },
+      "description": "Revocable and expiring QR join tokens managed by pump owners."
+    },
+    "/pumpAccessRequests/{requestId}": {
+      "schema": { "$ref": "#/entities/PumpAccessRequest" },
+      "description": "Worker join requests submitted via QR Code or Petrol Pump ID awaiting owner approval."
+    }
+  }
+}

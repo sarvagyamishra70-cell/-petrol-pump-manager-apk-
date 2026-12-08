@@ -1,0 +1,21 @@
+<resources>
+    <string name="app_name">Petrol Pump Manager</string>
+    <string name="offline_badge">100% Offline • Local Device Storage</string>
+    <string name="nav_dashboard">Dashboard</string>
+    <string name="nav_sales">Sales</string>
+    <string name="nav_stock">Stock</string>
+    <string name="nav_expenses">Expenses</string>
+    <string name="nav_more">More</string>
+    <string name="petrol">Petrol</string>
+    <string name="diesel">Diesel</string>
+    <string name="litres_unit">L</string>
+    <string name="no_data_yet">No entries recorded yet</string>
+    <string name="google_account_title">Google Account</string>
+    <string name="google_account_subtitle_signed_out">Optional cloud profile sign-in. All pump records remain 100% available offline without signing in.</string>
+    <string name="google_sign_in_button">Sign in with Google</string>
+    <string name="google_sign_out_button">Sign Out</string>
+    <string name="google_account_status_connected">Connected</string>
+    <string name="google_account_status_offline">Signed in • Offline</string>
+    <string name="google_account_status_not_signed_in">Offline mode • Not signed in</string>
+    <string name="google_account_retry_sync">Retry Sync</string>
+</resources>
